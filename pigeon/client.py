@@ -2,7 +2,9 @@ import asyncio
 import ipaddress
 import json
 import random
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
+from functools import partial
 from math import ceil, floor
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -28,6 +30,10 @@ from .models import (
 
 # Seconds to back off before each retry of a transient relay storage error.
 STORAGE_RETRIES = (0.2, 0.5, 1.2)
+# Seconds to back off before reopening a connection that failed or dropped.
+CONNECT_RETRIES = (0.25, 0.5)
+# Hosted relays can take several seconds to start after an idle period.
+OPEN_TIMEOUT = 12
 
 
 def retry_safe(request: Command) -> bool:
@@ -68,44 +74,78 @@ def relay_endpoint(relay: str) -> str:
     raise PigeonError("invalid_relay", "Use wss://host[:port], or ws:// for a loopback relay.")
 
 
+async def dial(relay: str, token: str) -> ClientConnection:
+    """Open a relay socket, retrying failures that happen before any frame is sent."""
+    endpoint = relay_endpoint(relay)
+    for delay in (*CONNECT_RETRIES, None):
+        try:
+            return await connect(
+                endpoint,
+                additional_headers={"Authorization": f"Bearer {token}"},
+                open_timeout=OPEN_TIMEOUT,
+                close_timeout=1,
+                max_size=MAX_FRAME,
+                compression=None,
+                proxy=None,
+            )
+        except InvalidStatus as exc:
+            status = exc.response.status_code
+            if status == 403:
+                raise PigeonError(
+                    "unauthenticated",
+                    "Relay rejected the credential or connection limit was reached.",
+                ) from None
+            error = PigeonError("connection", f"Relay returned HTTP {status}.")
+            if status < 500:
+                raise error from None
+        except (OSError, TimeoutError, WebSocketException) as exc:
+            error = PigeonError("connection", f"Relay connection failed ({type(exc).__name__}).")
+        if delay is None:
+            raise error
+        await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+    raise AssertionError("Retry loop exhausted.")
+
+
 @asynccontextmanager
 async def open_client(relay: str, token: str):
+    client = Client(await dial(relay, token), partial(dial, relay, token))
     try:
-        async with connect(
-            relay_endpoint(relay),
-            additional_headers={"Authorization": f"Bearer {token}"},
-            open_timeout=5,
-            close_timeout=1,
-            max_size=MAX_FRAME,
-            compression=None,
-            proxy=None,
-        ) as socket:
-            yield Client(socket)
-    except InvalidStatus as exc:
-        if exc.response.status_code == 403:
-            raise PigeonError(
-                "unauthenticated", "Relay rejected the credential or connection limit was reached."
-            ) from None
-        detail = f"Relay returned HTTP {exc.response.status_code}."
-        raise PigeonError("connection", detail) from None
+        yield client
     except (OSError, TimeoutError, WebSocketException) as exc:
         detail = f"Relay connection failed ({type(exc).__name__})."
         raise PigeonError("connection", detail) from None
+    finally:
+        await client.socket.close()
 
 
 class Client:
-    def __init__(self, socket: ClientConnection):
+    def __init__(
+        self,
+        socket: ClientConnection,
+        reopen: Callable[[], Awaitable[ClientConnection]] | None = None,
+    ):
         self.socket = socket
+        self.reopen = reopen
         self.lock = asyncio.Lock()
 
     async def call(self, request: Command, *, until: float | None = None):
-        """Send one frame. Retry transient storage errors, finishing by `until` if given."""
+        """Send one frame, finishing by `until` if given.
+
+        Retry transient storage errors. Reopen a dropped connection and resend when the
+        frame is safe to repeat, so a proxy that closes an idle socket does not end a wait.
+        """
         loop = asyncio.get_running_loop()
-        for delay in (*STORAGE_RETRIES, None):
+        retries = {"storage_unavailable": iter(STORAGE_RETRIES)}
+        if self.reopen is not None:
+            retries["connection"] = iter(CONNECT_RETRIES)
+        while True:
+            socket = self.socket
             try:
                 return await self.send(request)
             except PigeonError as exc:
-                if exc.code != "storage_unavailable" or delay is None or not retry_safe(request):
+                pending = retries.get(exc.code)
+                delay = next(pending, None) if pending is not None else None
+                if delay is None or not retry_safe(request):
                     raise
                 delay *= random.uniform(0.8, 1.2)
                 if until is not None:
@@ -116,7 +156,16 @@ class Client:
                         wait = min(request.wait, floor(left))
                         request = request.model_copy(update={"wait": wait})
                 await asyncio.sleep(delay)
-        raise AssertionError("Retry loop exhausted.")
+                if exc.code == "connection":
+                    await self.reconnect(socket)
+
+    async def reconnect(self, failed: ClientConnection):
+        async with self.lock:
+            if self.socket is not failed:
+                return
+            with suppress(Exception):
+                await failed.close()
+            self.socket = await self.reopen()
 
     async def send(self, request: Command):
         async with self.lock:
@@ -125,10 +174,16 @@ class Client:
                     # Omit unset fields so relays that predate them accept the frame.
                     await self.socket.send(request.model_dump_json(exclude_none=True))
                     response = json.loads(await self.socket.recv())
-            except (TimeoutError, asyncio.CancelledError):
+            except asyncio.CancelledError:
                 # A late reply could otherwise be mistaken for the next operation's reply.
                 await self.socket.close()
                 raise
+            except TimeoutError:
+                await self.socket.close()
+                raise PigeonError("connection", "Relay did not reply in time.") from None
+            except (OSError, WebSocketException) as exc:
+                detail = f"Relay connection dropped ({type(exc).__name__})."
+                raise PigeonError("connection", detail) from None
         if "error" in response:
             text = getattr(request, "message", None) or getattr(request, "content", None)
             if response["error"] == "invalid_frame" and len(text or "") > LEGACY_TEXT:
@@ -260,36 +315,30 @@ async def ask_agent(
     loop = asyncio.get_running_loop()
     until = loop.time() + wait
     submitted = False
-    for attempt in range(3):
-        try:
-            async with open_client(relay, token) as client:
-                if to is None:
-                    me = (await client.call(Ping()))["agent"]
-                    previous = await client.turn(Inspect(conversation_id=conversation_id))
-                    parties = {previous.request.sender, previous.request.recipient}
-                    if me not in parties:
-                        raise PigeonError("not_found", "Conversation or message not found.")
-                    to = (parties - {me}).pop()
-                submitted = True
-                return await client.ask(
-                    to,
-                    message,
-                    context=context,
-                    conversation_id=conversation_id,
-                    message_id=message_id,
-                    wait=max(0, ceil(until - loop.time())),
-                )
-        except PigeonError as exc:
-            # Client.call already retries storage errors on an open connection.
-            if exc.code not in ("connection", "storage_unavailable"):
-                raise
-            if attempt == 2 or exc.code == "storage_unavailable":
-                if submitted:
-                    raise PigeonError(
-                        exc.code,
-                        f"{exc} Check status for conversation {conversation_id}, "
-                        f"message {message_id}, before resending.",
-                    ) from None
-                raise
-            await asyncio.sleep(0.25 * 2**attempt)
-    raise AssertionError("Retry loop exhausted.")
+    try:
+        # Client.call already retries storage errors and reopens dropped connections.
+        async with open_client(relay, token) as client:
+            if to is None:
+                me = (await client.call(Ping()))["agent"]
+                previous = await client.turn(Inspect(conversation_id=conversation_id))
+                parties = {previous.request.sender, previous.request.recipient}
+                if me not in parties:
+                    raise PigeonError("not_found", "Conversation or message not found.")
+                to = (parties - {me}).pop()
+            submitted = True
+            return await client.ask(
+                to,
+                message,
+                context=context,
+                conversation_id=conversation_id,
+                message_id=message_id,
+                wait=max(0, ceil(until - loop.time())),
+            )
+    except PigeonError as exc:
+        if submitted and exc.code in ("connection", "storage_unavailable"):
+            raise PigeonError(
+                exc.code,
+                f"{exc} Check status for conversation {conversation_id}, "
+                f"message {message_id}, before resending.",
+            ) from None
+        raise

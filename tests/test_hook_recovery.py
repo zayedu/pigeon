@@ -265,7 +265,8 @@ def test_combined_hook_loss_contention_and_waiting(faulty_relay, cursor_home):
             empty = await mcp.call_tool(
                 "pigeon_receive", bound(other_chat, "pigeon_receive", {"wait": 0})
             )
-            assert empty.structuredContent == {"result": None}
+            assert empty.structuredContent["result"] is None
+            assert set(empty.structuredContent) == {"result", "chat_token"}
             denied = await mcp.call_tool(
                 "pigeon_history",
                 bound(other_chat, "pigeon_history", {"conversation_id": str(session)}),

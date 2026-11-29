@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from .models import Address, PigeonError, Share
+from .models import Address, PigeonError, Share, address
 
 
 def default_config() -> Path:
@@ -75,13 +75,34 @@ def state_path(path: Path) -> Path:
     return path.with_name(path.name + ".state")
 
 
+def chat_state(profile: Path, config: Config, chat_id: str) -> Path:
+    identity = hashlib.sha256(f"{config.relay}\n{config.agent}\n{chat_id}".encode()).hexdigest()
+    return state_path(profile) / "chats" / f"{identity}.json"
+
+
+def chat_address(profile: Path, config: Config, chat_id: str) -> str | None:
+    """The relay address of a chat's inbox, recorded after the relay first issued it."""
+    try:
+        return address.validate_python(
+            chat_state(profile, config, chat_id).with_suffix(".address").read_text().strip()
+        )
+    except (OSError, ValidationError):
+        return None
+
+
+def remember_chat_address(profile: Path | None, config: Config, chat_id: str, inbox: str):
+    # A shared chat keeps its address for life, so this never needs invalidating.
+    if profile is None or chat_address(profile, config, chat_id) == inbox:
+        return
+    write_atomic(chat_state(profile, config, chat_id).with_suffix(".address"), inbox + "\n")
+
+
 def chat_share(
     profile: Path | None, config: Config, chat_id: str | None, *, existing_only: bool = False
 ) -> Share:
     if profile is None or chat_id is None:
         return Share(session_id=uuid4(), session_token=secrets.token_urlsafe(32))
-    identity = hashlib.sha256(f"{config.relay}\n{config.agent}\n{chat_id}".encode()).hexdigest()
-    path = state_path(profile) / "chats" / f"{identity}.json"
+    path = chat_state(profile, config, chat_id)
     if existing_only and not path.is_file():
         raise PigeonError("not_found", "No local Pigeon inbox for that chat.")
     with config_lock(path):

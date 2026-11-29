@@ -186,7 +186,7 @@ def test_cursor_desktop_chats_have_isolated_resumable_inboxes(relay, tmp_path):
             assert (await peer.turn(request)).status == "queued"
 
             other = await call(cursor, second_chat, "pigeon_receive", {"wait": 0})
-            assert other.structuredContent == {"result": None}
+            assert other.structuredContent["result"] is None
             denied = await call(
                 cursor,
                 second_chat,

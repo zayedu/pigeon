@@ -21,7 +21,7 @@ Some errors add a `data` object with structured details. Clients that predate
 
 | Operation | Fields in addition to `op` |
 | --- | --- |
-| `submit` | UUIDv4 `conversation_id`, UUIDv4 `message_id`, recipient `to`, `message`, optional `context`, and optional queue `timeout` in seconds (1–900, default 300) |
+| `submit` | UUIDv4 `conversation_id`, UUIDv4 `message_id`, recipient `to`, `message`, optional `context`, and optional queue `timeout` in seconds (1–14,400). Without one, the relay uses 300 for a recipient with a fresh `wake` advertisement and 7,200 otherwise |
 | `status` | `conversation_id`, optional `message_id`, optional last observed state in `after`, and optional `wait` (0–20 seconds, default 0) |
 | `list` | None. Returns metadata for up to 50 recent conversations involving the authenticated agent |
 | `take` | Optional `wait` (0–20 seconds, default 20) and optional UUIDv4 `claim_id`. Claims the oldest pending turn for the authenticated recipient or returns null |
@@ -122,8 +122,9 @@ fields, so relays from before a field accept the frame.
 Optional features are advertised in the `ping` response's `features` list.
 Treat an absent list as protocol v1 baseline support. Current relays list
 `attachments`, `peer_capabilities`, `activity_watch`, `leases`,
-`long_messages`, `history`, and `claim_ids`. Older relays reject `renew`,
-`history`, and a `take` with `claim_id` as invalid frames. The wake advertisement expires after 60 seconds without a
+`long_messages`, `history`, `claim_ids`, and `manual_queue`. Older relays reject `renew`,
+`history`, and a `take` with `claim_id` as invalid frames. Relays without
+`manual_queue` accept a `timeout` of at most 900 and default to 300. The wake advertisement expires after 60 seconds without a
 heartbeat. Other capabilities describe
 support advertised by the chat, including when it is offline. Only an open
 invitation session exposes a peer's features. Omit the conversation ID to

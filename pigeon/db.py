@@ -12,9 +12,11 @@ from .models import (
     ACTIVE,
     LEASE,
     LEGACY_TEXT,
+    MANUAL_QUEUE_TIMEOUT,
     MAX_ATTACHMENT,
     MAX_FRAME,
     MAX_RUN,
+    QUEUE_TIMEOUT,
     ActivityWatch,
     Cancel,
     Finish,
@@ -462,6 +464,16 @@ class Store:
             return bool(result.rowcount)
 
     @staticmethod
+    def queue_timeout(db, recipient: str, now: float) -> int:
+        """A chat that wakes claims promptly. Give one without wake time to be checked."""
+        row = db.execute(
+            "SELECT features, expires_at FROM chat_capabilities WHERE agent=?", (recipient,)
+        ).fetchone()
+        if row and row["expires_at"] > now and "wake" in json.loads(row["features"]):
+            return QUEUE_TIMEOUT
+        return MANUAL_QUEUE_TIMEOUT
+
+    @staticmethod
     def accepts_long_messages(db, agent: str) -> bool:
         row = db.execute(
             "SELECT features FROM chat_capabilities WHERE agent=?", (agent,)
@@ -527,7 +539,8 @@ class Store:
                     conversation_id,
                     request.message,
                     context,
-                    request.timeout,
+                    # A retry without a timeout accepts the one the relay chose.
+                    existing["timeout"] if request.timeout is None else request.timeout,
                 )
                 stored = tuple(
                     existing[key]
@@ -613,6 +626,7 @@ class Store:
             ).fetchall()
             if len(pending) >= 64:
                 raise PigeonError("busy", "Recipient's queue is full. Try again later.")
+            timeout = request.timeout or self.queue_timeout(db, request.to, now)
             try:
                 db.execute(
                     """INSERT INTO turns
@@ -624,9 +638,9 @@ class Store:
                         conversation_id,
                         request.message,
                         context,
-                        request.timeout,
+                        timeout,
                         now,
-                        now + request.timeout,
+                        now + timeout,
                         sender,
                         request.to,
                     ),

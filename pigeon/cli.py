@@ -28,12 +28,14 @@ from .client import ask_agent, open_client, relay_endpoint
 from .config import (
     Config,
     Exposure,
+    chat_address,
     chat_share,
     config_lock,
     default_config,
     load,
     local_allowlist,
     local_lock,
+    remember_chat_address,
     save,
     state_path,
     validate_token,
@@ -187,12 +189,17 @@ def inspect_profile(path: Path, chat: str | None, *, create: bool = False) -> Co
     if chat.partition(":")[0] not in {"codex", "claude", "cursor", "antigravity"}:
         raise PigeonError("chat_id", "Use a chat ID such as codex:<thread-id>.")
     identity = chat_share(path, config, chat, existing_only=not create)
+    # The inbox token is the chat's stored session credential. With its address recorded,
+    # the command needs no extra relay round trip to resume the inbox.
+    if inbox := chat_address(path, config, chat):
+        return Config(relay=config.relay, agent=inbox, token=identity.session_token)
     try:
         result = asyncio.run(rpc(config, identity.model_copy(update={"resume": True})))
     except PigeonError as exc:
         if not create or exc.code != "not_found":
             raise
         result = asyncio.run(rpc(config, identity))
+    remember_chat_address(path, config, chat, result["address"])
     return Config(relay=config.relay, agent=result["address"], token=result["token"])
 
 

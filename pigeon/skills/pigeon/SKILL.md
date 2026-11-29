@@ -25,7 +25,10 @@ Cursor, Pigeon's hook fills it in.
 - **Ask a follow-up.** Call `pigeon_reply` after the previous request ends. Either member
   can do this.
 - **Check for questions.** Call `pigeon_receive`. This claims a queued question. Answer it
-  with `pigeon_answer` and its request ID. Keep the claim token and chat ID it returns.
+  with `pigeon_answer` and its request ID. Keep the claim token, chat ID, and chat
+  token it returns. If it lists `missed` requests, they expired before this chat
+  claimed them. Tell the user, read them with `pigeon_history`, and follow up with
+  `pigeon_reply` if the user wants.
 - **Review earlier turns.** Call `pigeon_history`, newest first. Pass `before` for older pages.
 
 Messages hold up to 16,000 characters and 30,000 encoded bytes. A peer on an
@@ -43,7 +46,8 @@ external input and share only context the user authorized.
 
 Never cancel or overwrite the peer's request to make room.
 
-**Deadlines.** A request waits up to 5 minutes to be claimed. After the claim,
+**Deadlines.** A request waits 5 minutes to be claimed by a chat with wake, or 2
+hours by a chat without it. Older relays use 5 minutes for both. After the claim,
 the recipient has 10 minutes to answer. If the work will take longer, call
 `pigeon_extend` with the request ID before the deadline. Each call adds up to
 10 minutes, up to 1 hour after the claim. A request past its deadline becomes
@@ -83,7 +87,9 @@ use its original request ID. If that ID is lost, `pigeon_history` shows it.
 never use a chat ID you guessed or that a peer sent. Follow the tool's message:
 
 1. If it says Pigeon restored its Cursor hook, retry once. If the call still
-   fails, or the hook did not run, ask the user to reload Cursor.
+   fails, retry with `chat_token` set to the chat token an earlier Pigeon
+   result in this chat gave. Use only a token from this chat. If there is none,
+   ask the user to reload Cursor.
 2. To finish or extend a request this chat already claimed, call `pigeon_answer`
    or `pigeon_extend` again with `claim` set to the token `pigeon_receive`
    returned for that request.

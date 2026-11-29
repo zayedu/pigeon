@@ -37,6 +37,11 @@ CLAIMED = (
 # Error codes for a call that arrived without a binding. A claim token can still
 # authorize finishing that chat's claimed request.
 UNBOUND_CODES = frozenset({"chat_unbound", "hook_restored", "hook_removed"})
+# Seconds after a repair during which Pigeon will not rewrite hooks.json again. A tool
+# that keeps removing the hook wins, while a periodic device-management sync is repaired.
+REPAIR_COOLDOWN = 60.0
+# Recovery for any call while the hook is not running.
+TOKEN = " If a Pigeon result in this chat gave a chat token, retry with chat_token set to it."
 
 
 def hooks_path() -> Path:
@@ -50,15 +55,15 @@ def missing_binding(command: str | None, *, may_repair: bool) -> PigeonError:
         return PigeonError(
             "chat_unbound",
             "Pigeon's Cursor hook is installed but did not run for this call. "
-            "Reload Cursor, then retry." + CLAIMED,
+            "Reload Cursor, then retry." + TOKEN + CLAIMED,
         )
     if command is None or not may_repair:
         # Rewriting a file another tool keeps resetting would only fight that tool.
         return PigeonError(
             "hook_removed",
-            f"Pigeon's hook was removed from {path} again after Pigeon restored it, so "
-            "Pigeon will not rewrite it. If a device-management tool manages that file, "
-            "ask its owner to allow Pigeon's preToolUse hook." + CLAIMED,
+            f"Pigeon's hook was removed from {path} again within a minute of Pigeon "
+            "restoring it, so Pigeon will not rewrite it now. If a device-management tool "
+            "manages that file, ask its owner to allow Pigeon's preToolUse hook." + TOKEN + CLAIMED,
         )
     try:
         register_hook(path, command)
@@ -66,13 +71,13 @@ def missing_binding(command: str | None, *, may_repair: bool) -> PigeonError:
         return PigeonError(
             "hook_removed",
             f"Pigeon's hook is missing from {path} and could not be restored: {exc} "
-            "Run pigeon setup cursor." + CLAIMED,
+            "Run pigeon setup cursor." + TOKEN + CLAIMED,
         )
     return PigeonError(
         "hook_restored",
         f"Something removed Pigeon's hook from {path}. Pigeon restored it and kept your "
         "other hooks. Retry. Cursor's editor applies the hook at once. The Cursor CLI "
-        "needs a new session." + CLAIMED,
+        "needs a new session." + TOKEN + CLAIMED,
     )
 
 

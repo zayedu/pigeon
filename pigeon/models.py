@@ -22,6 +22,10 @@ MAX_TEXT = 16_000
 MAX_TEXT_BYTES = 30_000
 MAX_WAIT = 20
 QUEUE_TIMEOUT = 300
+# Default queue timeout for a recipient without a fresh wake advertisement. Such a chat
+# sees a request only when someone asks it to check Pigeon.
+MANUAL_QUEUE_TIMEOUT = 7_200
+MAX_QUEUE_TIMEOUT = 14_400
 LEASE = 600
 MAX_RUN = 3_600
 MAX_ATTACHMENT = 1024 * 1024
@@ -33,6 +37,7 @@ RELAY_FEATURES = (
     "long_messages",
     "history",
     "claim_ids",
+    "manual_queue",
 )
 Username = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
 
@@ -115,8 +120,9 @@ class Submit(Frame):
     to: Address
     message: Content
     context: Context | None = None
-    # Seconds the request may wait before the recipient claims it.
-    timeout: Annotated[int, Field(strict=True, ge=1, le=900)] = QUEUE_TIMEOUT
+    # Seconds the request may wait before the recipient claims it. Unset lets the relay
+    # choose from the recipient's wake support. Relays before 0.2.2 accept at most 900.
+    timeout: Annotated[int, Field(strict=True, ge=1, le=MAX_QUEUE_TIMEOUT)] | None = None
 
 
 class Inspect(Frame):
