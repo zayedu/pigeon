@@ -859,6 +859,55 @@ def receive(ctx: typer.Context, chat: RequiredChat, wait: Wait = 0):
     show(asyncio.run(take()))
 
 
+WAKE_LINE = "PIGEON_WAKE"
+
+
+@app.command()
+def watch(
+    ctx: typer.Context,
+    chat: RequiredChat,
+    timeout: Annotated[
+        int, typer.Option(min=0, help="Seconds to watch before giving up. 0 waits until woken.")
+    ] = 0,
+):
+    """Print one PIGEON_WAKE line when a peer question or an awaited answer arrives, then exit.
+
+    Run it in the background from an agent that can react to command output, such as a
+    Cursor chat, so the chat stays idle until Pigeon has something for it. The line names
+    only the chat, never peer text.
+    """
+    from .wake import listen
+
+    actor = inspect_profile(setup_profile(ctx), chat)
+
+    async def run() -> bool:
+        async with open_client(actor.relay, actor.token) as client:
+            features = (await client.call(Ping())).get("features", [])
+        woke = asyncio.Event()
+
+        async def notify():
+            woke.set()
+
+        # Without "wake" in the advertisement, the relay keeps the longer queue timeout
+        # for chats that only check Pigeon when prompted.
+        listener = asyncio.create_task(listen(actor, notify, features=features))
+        try:
+            async with asyncio.timeout(timeout or None):
+                await woke.wait()
+            return True
+        except TimeoutError:
+            return False
+        finally:
+            listener.cancel()
+            with suppress(asyncio.CancelledError):
+                await listener
+
+    if asyncio.run(run()):
+        print(f"{WAKE_LINE} {json.dumps({'chat': chat})}", flush=True)
+    else:
+        print(f"PIGEON_IDLE {json.dumps({'chat': chat})}", flush=True)
+
+
 @app.command()
 def answer(ctx: typer.Context, message_id: UUID, message: Message, chat: RequiredChat):
     """Answer a request this chat claimed."""

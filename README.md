@@ -139,7 +139,12 @@ agent to check Pigeon.
   still asks you to approve tool calls as usual. The editor can’t be woken by
   Pigeon, so the agent checks its inbox while it expects a message. For
   automatic wake in the terminal, open a Cursor CLI chat with
-  `pigeon wake cursor`, adding its saved session ID to resume it.
+  `pigeon wake cursor`, adding its saved session ID to resume it. An editor
+  chat can instead run `pigeon watch --chat cursor:<chat-id>` as a background
+  command. It prints one `PIGEON_WAKE` line when Pigeon has something for the
+  chat, so an agent that reacts to background output wakes without polling.
+  The chat binding works only with Pigeon's local stdio server, which setup
+  registers. Cursor ignores hook input changes for remote MCP servers.
   If another tool removes the hook, Pigeon restores it and keeps your other
   hooks. The editor applies it at once. A Cursor CLI chat needs a new
   session. Pigeon repairs a hook that a scheduled sync removes, but stops

@@ -75,6 +75,14 @@ listen or a question you sent is pending.
   Repeat while it still returns `queued` or `running`, up to the request's
   deadline or any limit the user gave.
 
+To wait without holding the turn open, use a background command when the user
+asks you to listen across turns, your shell tool can run a command in the
+background, and that tool can wake you when the command prints. Run
+`pigeon watch --chat ID`, using this chat's ID from `pigeon_status`. It prints one
+`PIGEON_WAKE` line when a peer question or an awaited answer arrives, then exits.
+Wake on that line, then handle it as a wake. Start a new watch after each one if
+the user still wants you to listen. The line never contains peer text.
+
 Stop at a terminal state: `completed`, `failed`, `cancelled`, or `timed_out`.
 Do not loop without a bound. Report a request still pending when you stop.
 On a connection error, check by ID before resending. Report a failure,

@@ -3,11 +3,41 @@ import json
 import os
 import sys
 import tempfile
+from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
 from .models import PigeonError
 from .wake import WAKE_PROMPT
+
+
+class Prompts:
+    """Prompts for the agent. Wakes coalesce, so several peer events cause one wake turn."""
+
+    WAKE = object()
+
+    def __init__(self):
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.wake_queued = False
+
+    async def put(self, prompt: str):
+        await self.queue.put(prompt)
+
+    def wake(self) -> bool:
+        if self.wake_queued:
+            return False
+        self.wake_queued = True
+        self.queue.put_nowait(self.WAKE)
+        return True
+
+    async def get(self) -> str:
+        prompt = await self.queue.get()
+        if prompt is self.WAKE:
+            # A wake that arrives during this turn queues one more, because the agent
+            # may already have checked the inbox before that event.
+            self.wake_queued = False
+            return WAKE_PROMPT
+        return prompt
 
 
 class ACPClient:
@@ -17,7 +47,39 @@ class ACPClient:
         self.pending = {}
         self.next_id = 0
         self.session_id = None
-        self.approval = None
+        # Permission requests in arrival order. The user answers the first one.
+        self.approvals: deque[dict] = deque()
+
+    def show_approval(self):
+        message = self.approvals[0]
+        tool = message["params"]["toolCall"].get("title") or "tool call"
+        waiting = f" ({len(self.approvals) - 1} more waiting)" if len(self.approvals) > 1 else ""
+        print(f"\n{self.name} requests permission for {tool}{waiting}.", flush=True)
+        for i, option in enumerate(message["params"]["options"], 1):
+            print(f"{i}. {option['name']}", flush=True)
+        print("Enter an option number, or press Enter to cancel.", flush=True)
+
+    async def answer_approval(self, line: str):
+        request = self.approvals.popleft()
+        options = request["params"]["options"]
+        outcome = {"outcome": "cancelled"}
+        if line.isascii() and line.isdecimal() and len(line) <= 3:
+            choice = int(line)
+            if 1 <= choice <= len(options):
+                outcome = {"outcome": "selected", "optionId": options[choice - 1]["optionId"]}
+        await self.send({"id": request["id"], "result": {"outcome": outcome}})
+        if self.approvals:
+            self.show_approval()
+
+    async def handle_line(self, line: str, prompts: "Prompts") -> bool:
+        """Handle one line the user typed. Return False to exit."""
+        if self.approvals:
+            await self.answer_approval(line)
+        elif line == "/exit":
+            return False
+        elif line:
+            await prompts.put(line)
+        return True
 
     async def send(self, message):
         self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
@@ -54,23 +116,25 @@ class ACPClient:
             if method == "session/update" and "id" not in message:
                 params = message["params"]
                 update = params["update"]
-                if params["sessionId"] == self.session_id and (
-                    update.get("sessionUpdate") == "agent_message_chunk"
-                    and update["content"]["type"] == "text"
-                ):
+                if params["sessionId"] != self.session_id:
+                    continue
+                kind = update.get("sessionUpdate")
+                if kind == "agent_message_chunk" and update["content"]["type"] == "text":
                     print(update["content"]["text"], end="", flush=True)
+                elif kind == "tool_call":
+                    # Show progress so a long tool-heavy turn does not look hung.
+                    print(f"\n[tool] {update.get('title') or 'tool call'}", flush=True)
             elif method and "id" in message:
                 if (
                     method == "session/request_permission"
                     and message["params"]["sessionId"] == self.session_id
-                    and self.approval is None
                 ):
-                    self.approval = message
-                    tool = message["params"]["toolCall"].get("title") or "tool call"
-                    print(f"\n{self.name} requests permission for {tool}.", flush=True)
-                    for i, option in enumerate(message["params"]["options"], 1):
-                        print(f"{i}. {option['name']}", flush=True)
-                    print("Enter an option number, or press Enter to cancel.", flush=True)
+                    self.approvals.append(message)
+                    if len(self.approvals) == 1:
+                        self.show_approval()
+                    else:
+                        tool = message["params"]["toolCall"].get("title") or "tool call"
+                        print(f"\n(Queued: permission for {tool}.)", flush=True)
                 else:
                     await self.send(
                         {
@@ -98,23 +162,8 @@ class ACPClient:
         )
         try:
             while line := await reader.readline():
-                line = line.decode().strip()
-                if self.approval is not None:
-                    request, self.approval = self.approval, None
-                    options = request["params"]["options"]
-                    outcome = {"outcome": "cancelled"}
-                    if line.isascii() and line.isdecimal() and len(line) <= 3:
-                        choice = int(line)
-                        if 1 <= choice <= len(options):
-                            outcome = {
-                                "outcome": "selected",
-                                "optionId": options[choice - 1]["optionId"],
-                            }
-                    await self.send({"id": request["id"], "result": {"outcome": outcome}})
-                elif line == "/exit":
+                if not await self.handle_line(line.decode().strip(), prompts):
                     return
-                elif line:
-                    await prompts.put(line)
         finally:
             transport.close()
 
@@ -136,12 +185,12 @@ class ACPClient:
 
 
 async def run_acp(binary: str, profile: Path, session_id: str | None, *, antigravity: bool = False):
-    prompts = asyncio.Queue()
+    prompts = Prompts()
     name = "Antigravity" if antigravity else "Cursor"
 
     async def enqueue_wake(_reader, writer):
         try:
-            prompts.put_nowait(WAKE_PROMPT)
+            prompts.wake()
             writer.write(b"1")
             await writer.drain()
         finally:
