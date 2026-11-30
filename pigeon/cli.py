@@ -358,6 +358,10 @@ def cursor_hook_command() -> str:
     return shlex.join([*pigeon_command(), "cursor-hook"])
 
 
+def cursor_stop_command(profile: Path) -> str:
+    return shlex.join([*pigeon_command(), "--config", str(profile), "cursor-stop-hook"])
+
+
 def skill_path(client: str) -> Path:
     # Codex and Cursor both read ~/.agents/skills.
     skill_root = Path.home() / ".agents"
@@ -427,6 +431,20 @@ def cursor_hook():
     except (PigeonError, ValueError) as exc:
         reason = f"Pigeon's Cursor hook failed: {exc}"
         result = {"permission": "deny", "agent_message": reason, "user_message": reason}
+    typer.echo(json.dumps(result))
+
+
+@app.command("cursor-stop-hook", hidden=True)
+def cursor_stop_hook(ctx: typer.Context):
+    """Answer a Cursor stop hook event on stdin, waking a Pigeon chat when it has activity."""
+    from . import cursor
+
+    try:
+        result = asyncio.run(cursor.stop_wake(json.load(sys.stdin), ctx.obj))
+    except (PigeonError, OSError, ValueError) as exc:
+        # A failed wake must never disturb the chat. Cursor logs stderr.
+        print(f"Pigeon's Cursor stop hook did not watch: {exc}", file=sys.stderr)
+        result = {}
     typer.echo(json.dumps(result))
 
 
@@ -1039,6 +1057,7 @@ def mcp_server(
             cursor_endpoint=cursor_endpoint,
             cursor_chat=cursor,
             cursor_hook_command=cursor_hook_command() if cursor else None,
+            cursor_stop_command=cursor_stop_command(ctx.obj) if cursor else None,
             antigravity_session_file=antigravity_session_file,
             profile=ctx.obj,
         ).run(transport="stdio")
@@ -1063,8 +1082,8 @@ def register_mcp(path: Path, host: str, scope: str, *, name: str):
 
         register_cursor(Path.home() / ".cursor" / "mcp.json", name, [*command, "--cursor"])
         cursor.load_key(create=True)
-        cursor.register_hook(cursor.hooks_path(), cursor_hook_command())
-        typer.echo("Reload Cursor to load Pigeon and its chat identity hook.")
+        cursor.register_hook(cursor.hooks_path(), cursor_hook_command(), cursor_stop_command(path))
+        typer.echo("Reload Cursor to load Pigeon and its chat identity and wake hooks.")
         return
     binary = shutil.which(host)
     if not binary:

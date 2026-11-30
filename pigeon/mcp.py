@@ -135,6 +135,7 @@ def create_mcp(
     cursor_endpoint: str | None = None,
     cursor_chat: bool = False,
     cursor_hook_command: str | None = None,
+    cursor_stop_command: str | None = None,
     antigravity_session_file: Path | None = None,
     profile: Path | None = None,
 ) -> FastMCP:
@@ -188,7 +189,9 @@ def create_mcp(
             # removes it again within the cooldown.
             now = time.monotonic()
             may_repair = last_repair is None or now - last_repair >= cursor.REPAIR_COOLDOWN
-            error = cursor.missing_binding(cursor_hook_command, may_repair=may_repair)
+            error = cursor.missing_binding(
+                cursor_hook_command, may_repair=may_repair, stop_command=cursor_stop_command
+            )
             if error.code == "hook_restored":
                 last_repair = now
             bound_chat.set(error)
@@ -575,7 +578,8 @@ def create_mcp(
                 elif cursor_endpoint is not None:
                     notify = partial(notify_acp, cursor_endpoint)
                 elif chat_id.startswith("cursor:"):
-                    # Cursor's editor offers no API to prompt an idle chat.
+                    # Cursor's editor offers no API to prompt an idle chat. Its stop hook
+                    # wakes the chat instead, for a while after each turn.
                     notify = None
                 elif claude_channel:
                     notify = partial(
@@ -651,12 +655,21 @@ def create_mcp(
                 tokens = token_field(chat_id_for(ctx))
             except PigeonError as exc:
                 raise tool_error(exc) from None
-            wake_status = (
-                "A wake listener is attached. The agent app's inbound settings still apply."
-                if wake
-                else "Automatic wake is unavailable in this chat. Check Pigeon with pigeon_receive "
-                "and follow sent requests with pigeon_status and a wait."
-            )
+            if wake:
+                wake_status = (
+                    "A wake listener is attached. The agent app's inbound settings still apply."
+                )
+            elif cursor_chat and cursor.stop_hook_installed(cursor.hooks_path()):
+                wake_status = (
+                    "Cursor wakes this chat when a peer question or an awaited answer arrives, "
+                    "for up to an hour after each of its turns. After that, check Pigeon with "
+                    "pigeon_receive."
+                )
+            else:
+                wake_status = (
+                    "Automatic wake is unavailable in this chat. Check Pigeon with "
+                    "pigeon_receive and follow sent requests with pigeon_status and a wait."
+                )
             return CallToolResult(
                 content=[
                     TextContent(type="text", text=result["key"]),

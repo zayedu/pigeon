@@ -40,6 +40,10 @@ UNBOUND_CODES = frozenset({"chat_unbound", "hook_restored", "hook_removed"})
 # Seconds after a repair during which Pigeon will not rewrite hooks.json again. A tool
 # that keeps removing the hook wins, while a periodic device-management sync is repaired.
 REPAIR_COOLDOWN = 60.0
+# Seconds Cursor lets the stop hook run. The hook watches for Pigeon activity for most of
+# it, so a Pigeon chat can be woken for up to an hour after each turn.
+STOP_TIMEOUT = 3600
+STOP_WATCH = STOP_TIMEOUT - 60
 # Recovery for any call while the hook is not running.
 TOKEN = " If a Pigeon result in this chat gave a chat token, retry with chat_token set to it."
 
@@ -48,7 +52,9 @@ def hooks_path() -> Path:
     return Path.home() / ".cursor" / "hooks.json"
 
 
-def missing_binding(command: str | None, *, may_repair: bool) -> PigeonError:
+def missing_binding(
+    command: str | None, *, may_repair: bool, stop_command: str | None = None
+) -> PigeonError:
     """Explain a call without a binding, restoring a removed hook if allowed."""
     path = hooks_path()
     if hook_installed(path):
@@ -66,7 +72,7 @@ def missing_binding(command: str | None, *, may_repair: bool) -> PigeonError:
             "manages that file, ask its owner to allow Pigeon's preToolUse hook." + TOKEN + CLAIMED,
         )
     try:
-        register_hook(path, command)
+        register_hook(path, command, stop_command)
     except PigeonError as exc:
         return PigeonError(
             "hook_removed",
@@ -155,7 +161,13 @@ def hook_entry(command: str) -> dict:
     }
 
 
-def register_hook(path: Path, command: str):
+def stop_entry(command: str) -> dict:
+    # Each turn's hook decides for itself whether to wake again, so Cursor needs no cap.
+    return {"command": command, "loop_limit": None, "timeout": STOP_TIMEOUT}
+
+
+def register_hook(path: Path, command: str, stop_command: str | None = None):
+    """Install Pigeon's preToolUse hook and, if given, its stop hook. Keep other hooks."""
     with config_lock(path):
         original = path.read_bytes() if path.exists() else None
         try:
@@ -163,20 +175,38 @@ def register_hook(path: Path, command: str):
         except ValueError:
             raise PigeonError("invalid_config", f"Fix the JSON in {path}, then retry.") from None
         hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
-        entries = hooks.get("preToolUse", []) if isinstance(hooks, dict) else None
-        if not isinstance(entries, list):
-            raise PigeonError("invalid_config", f"Fix the hook configuration in {path}.")
-        entry = hook_entry(command)
-        # Replace an earlier Pigeon entry, such as one from a previous install path.
-        kept = [item for item in entries if not is_pigeon_hook(item)]
-        if kept + [entry] == entries:
+        wanted = {"preToolUse": (hook_entry(command), is_pigeon_hook)}
+        if stop_command is not None:
+            wanted["stop"] = (stop_entry(stop_command), is_pigeon_stop_hook)
+        updated = {}
+        for event, (entry, ours) in wanted.items():
+            entries = hooks.get(event, []) if isinstance(hooks, dict) else None
+            if not isinstance(entries, list):
+                raise PigeonError("invalid_config", f"Fix the hook configuration in {path}.")
+            # Replace an earlier Pigeon entry, such as one from a previous install path.
+            kept = [item for item in entries if not ours(item)]
+            if kept + [entry] != entries:
+                updated[event] = kept + [entry]
+        if not updated:
             return
         settings.setdefault("version", 1)
-        settings.setdefault("hooks", {})["preToolUse"] = kept + [entry]
+        settings.setdefault("hooks", {}).update(updated)
         # Another tool may write without Pigeon's lock. Do not replace its newer copy.
         if (path.read_bytes() if path.exists() else None) != original:
             raise PigeonError("invalid_config", f"{path} changed while Pigeon was updating it.")
         write_atomic(path, json.dumps(settings, indent=2) + "\n")
+
+
+def is_pigeon_stop_hook(item) -> bool:
+    return isinstance(item, dict) and str(item.get("command", "")).endswith(" cursor-stop-hook")
+
+
+def stop_hook_installed(path: Path) -> bool:
+    try:
+        entries = json.loads(path.read_text())["hooks"]["stop"]
+        return any(is_pigeon_stop_hook(item) for item in entries)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def is_pigeon_hook(item) -> bool:
@@ -189,3 +219,87 @@ def hook_installed(path: Path) -> bool:
         return any(is_pigeon_hook(item) for item in entries)
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+async def stop_wake(event: dict, profile: Path, *, watch_for: float = STOP_WATCH) -> dict:
+    """Answer a Cursor stop hook event: wait for Pigeon activity, then start a wake turn.
+
+    Cursor submits `followup_message` as the next user message in the chat that just
+    finished a turn. A chat without a Pigeon inbox and an open session returns at once.
+    The newest hook for a chat replaces an older one, so turns never stack wakes.
+    """
+    import asyncio
+    import secrets
+    import time
+
+    from .client import open_client
+    from .config import Config, chat_address, chat_share, chat_state, load, remember_chat_address
+    from .models import ListCalls, Ping
+    from .wake import WAKE_PROMPT, WAKE_RETRY_DELAYS, listen
+
+    conversation = event.get("conversation_id")
+    if (
+        event.get("hook_event_name") != "stop"
+        or event.get("status") != "completed"
+        or not isinstance(conversation, str)
+        or not CONVERSATION.fullmatch(conversation)
+    ):
+        return {}
+    chat = f"cursor:{conversation}"
+    config = load(profile)
+    try:
+        share = chat_share(profile, config, chat, existing_only=True)
+    except PigeonError:
+        return {}
+    state = chat_state(profile, config, chat)
+    owner, woke = state.with_suffix(".stop"), state.with_suffix(".woke")
+    claim = secrets.token_hex(8)
+    owner.write_text(claim)
+    address = chat_address(profile, config, chat)
+    if address is None:
+        async with open_client(config.relay, config.token) as client:
+            address = (await client.call(share.model_copy(update={"resume": True})))["address"]
+        remember_chat_address(profile, config, chat, address)
+    inbox = Config(relay=config.relay, agent=address, token=share.session_token)
+    async with open_client(inbox.relay, inbox.token) as client:
+        features = (await client.call(Ping())).get("features", [])
+        sessions = await client.call(ListCalls())
+    if not any(not row.get("closed") for row in sessions):
+        return {}
+    # Never wake twice for one request, even if this chat could not claim it.
+    attempts = {}
+    with suppress(OSError):
+        if previous := woke.read_text().strip():
+            attempts[previous] = (len(WAKE_RETRY_DELAYS) + 1, 0, time.time() + STOP_TIMEOUT)
+    diagnostics: dict = {}
+    activity = asyncio.Event()
+
+    async def notify():
+        activity.set()
+
+    def superseded() -> bool:
+        try:
+            return owner.read_text() != claim
+        except OSError:
+            return True
+
+    listener = asyncio.create_task(
+        listen(inbox, notify, features=features, diagnostics=diagnostics, attempts=attempts)
+    )
+    try:
+        until = time.monotonic() + watch_for
+        while not activity.is_set():
+            if superseded() or time.monotonic() >= until:
+                return {}
+            with suppress(TimeoutError):
+                await asyncio.wait_for(activity.wait(), 1)
+    finally:
+        listener.cancel()
+        with suppress(asyncio.CancelledError):
+            await listener
+    if superseded():
+        return {}
+    request = (diagnostics.get("last_notification") or {}).get("request_id")
+    if request:
+        write_atomic(woke, request + "\n")
+    return {"followup_message": WAKE_PROMPT}

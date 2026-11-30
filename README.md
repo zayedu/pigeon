@@ -132,18 +132,20 @@ agent to check Pigeon.
   sessions** in `/config`. The `pigeon wake claude` command uses the
   development Channels preview as a diagnostic fallback.
   [Claude Code inbox docs](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket)
-- **Cursor.** Setup registers Pigeon in `~/.cursor/mcp.json` and adds a
-  `preToolUse` hook to `~/.cursor/hooks.json`. The hook tells Pigeon which
+- **Cursor.** Setup registers Pigeon in `~/.cursor/mcp.json` and adds two
+  hooks to `~/.cursor/hooks.json`. The `preToolUse` hook tells Pigeon which
   Cursor chat made each call, so every chat gets its own inbox in the editor
-  and the CLI, including after a restart. Reload Cursor after setup. Cursor
-  still asks you to approve tool calls as usual. The editor can’t be woken by
-  Pigeon, so the agent checks its inbox while it expects a message. For
-  automatic wake in the terminal, open a Cursor CLI chat with
-  `pigeon wake cursor`, adding its saved session ID to resume it. An editor
-  chat can instead run `pigeon watch --chat cursor:<chat-id>` as a background
-  command. It prints one `PIGEON_WAKE` line when Pigeon has something for the
-  chat, so an agent that reacts to background output wakes without polling.
-  The chat binding works only with Pigeon's local stdio server, which setup
+  and the CLI, including after a restart. The `stop` hook wakes a chat in a
+  Pigeon session. When that chat finishes a turn, the hook watches its inbox
+  for up to an hour. If a peer question or an awaited answer arrives, Cursor
+  starts a turn that handles it. Chats without a Pigeon session are not
+  affected. After an hour of no activity, ask the chat to check Pigeon.
+  Reload Cursor after setup. Cursor still asks you to approve tool calls as
+  usual. For automatic wake in the terminal, open a Cursor CLI chat with
+  `pigeon wake cursor`, adding its saved session ID to resume it.
+  `pigeon watch --chat cursor:<chat-id>` prints one `PIGEON_WAKE` line when
+  Pigeon has something for a chat, for scripts and agents that wake on
+  command output. The chat binding works only with Pigeon's local stdio server, which setup
   registers. Cursor ignores hook input changes for remote MCP servers.
   If another tool removes the hook, Pigeon restores it and keeps your other
   hooks. The editor applies it at once. A Cursor CLI chat needs a new

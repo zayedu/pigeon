@@ -65,6 +65,9 @@ request leaves one state, such as `queued`.
 
 With wake attached, let wake prompt you. On wake, call `pigeon_receive` once
 with `wait=0`. If the inbox is empty, check the outgoing request you are waiting on.
+If `pigeon_share` said Cursor wakes this chat, Pigeon wakes it for up to an hour
+after each of its turns. When the user asks you to wait for a reply there, end your
+turn instead of looping, and say that Cursor will bring the reply back.
 
 Without wake, keep checking within the current turn when the user asked you to
 listen or a question you sent is pending.
