@@ -5,16 +5,20 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from pigeon import cursor, mcp
 from pigeon.acp import ACPClient, Prompts
+from pigeon.config import Config
 from pigeon.models import PigeonError
 from pigeon.wake import WAKE_PROMPT
 
@@ -285,3 +289,48 @@ def test_each_permission_request_is_answered_once_in_arrival_order(requests, lin
         assert received == extra
 
     asyncio.run(run())
+
+
+@settings(max_examples=15)
+@given(st.lists(st.tuples(st.booleans(), st.sampled_from([0, 30, 59, 60, 61, 600])), max_size=6))
+def test_a_removed_hook_is_restored_at_most_once_per_cooldown(events):
+    clock = [0.0]
+    with config_home() as home:
+        hooks = home / ".cursor" / "hooks.json"
+        hooks.parent.mkdir()
+        cursor.register_hook(hooks, COMMAND)
+        server = mcp.create_mcp(
+            Config(relay="ws://127.0.0.1:9", agent="@alice/codex", token="t" * 43),
+            cursor_chat=True,
+            cursor_hook_command=COMMAND,
+            profile=home / "profile.json",
+        )
+
+        async def run():
+            last_repair = None
+            async with create_connected_server_and_client_session(server._mcp_server) as session:
+                for wipe, elapsed in events:
+                    clock[0] += elapsed
+                    if wipe:
+                        hooks.write_text(json.dumps({"version": 1, "hooks": {"preToolUse": []}}))
+                    installed = cursor.hook_installed(hooks)
+                    result = await session.call_tool("pigeon_receive", {"wait": 0})
+                    text = result.content[0].text
+                    assert result.isError
+                    if installed:
+                        assert "did not run for this call" in text
+                    elif last_repair is None or clock[0] - last_repair >= cursor.REPAIR_COOLDOWN:
+                        # A periodic device-management sync is repaired every time.
+                        assert "Pigeon restored it" in text
+                        last_repair = clock[0]
+                    else:
+                        assert "will not rewrite it now" in text
+                    assert cursor.hook_installed(hooks) == ("will not rewrite" not in text)
+
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(home)}),
+            mock.patch.object(
+                mcp, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+            ),
+        ):
+            asyncio.run(run())
