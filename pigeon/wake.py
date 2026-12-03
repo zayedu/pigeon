@@ -49,37 +49,22 @@ async def native_codex_wake(metadata: object) -> Callable[[], Awaitable[None]] |
         return None
     try:
         async with asyncio.timeout(2), unix_connect(str(socket), close_timeout=0.2) as client:
-            await client.send(
-                json.dumps(
-                    {
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {"clientInfo": {"name": "pigeon", "version": "0.2.3"}},
-                    }
-                )
-            )
-            reply = json.loads(await client.recv())
-            while reply.get("id") != 1:
-                reply = json.loads(await client.recv())
-            if "result" not in reply:
+
+            async def request(number: int, method: str, params: dict) -> dict:
+                await client.send(json.dumps({"id": number, "method": method, "params": params}))
+                while (reply := json.loads(await client.recv())).get("id") != number:
+                    pass
+                return reply
+
+            info = {"clientInfo": {"name": "pigeon", "version": "0.2.3"}}
+            if "result" not in await request(1, "initialize", info):
                 return None
             await client.send('{"method":"initialized"}')
             # A saved thread can be read from multiple servers. Require the daemon
             # to report a live thread before binding wake to its socket.
             cursor = None
             while True:
-                await client.send(
-                    json.dumps(
-                        {
-                            "id": 2,
-                            "method": "thread/loaded/list",
-                            "params": {"cursor": cursor},
-                        }
-                    )
-                )
-                reply = json.loads(await client.recv())
-                while reply.get("id") != 2:
-                    reply = json.loads(await client.recv())
+                reply = await request(2, "thread/loaded/list", {"cursor": cursor})
                 result = reply.get("result", {})
                 if str(thread) in result.get("data", []):
                     return partial(queue_codex, binary, thread, f"unix://{socket}")
@@ -150,13 +135,6 @@ async def notify_claude_inbox(endpoint: str, token: str | None):
             await writer.wait_closed()
 
 
-async def _remember_terminal(client, seen: set[str]):
-    for row in await client.call(ListCalls()):
-        message_id = row.get("message_id")
-        if message_id and row.get("status") in TERMINAL:
-            seen.add(message_id)
-
-
 async def _ready_replies(client, config: Config, seen: set[str], inflight: set[str]) -> list[str]:
     ready = []
     for row in await client.call(ListCalls()):
@@ -216,7 +194,9 @@ async def listen(
                             if row["request_sender"] == config.agent and row["status"] in ACTIVE:
                                 waiting.add(UUID(row["message_id"]))
                     else:
-                        await _remember_terminal(client, seen)
+                        for row in await client.call(ListCalls()):
+                            if row.get("message_id") and row.get("status") in TERMINAL:
+                                seen.add(row["message_id"])
                     primed = True
                 while expires_at is None or time.time() < expires_at:
                     if advertised and time.monotonic() - last_advertised >= 30:
