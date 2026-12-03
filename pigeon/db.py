@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -127,6 +128,9 @@ MIGRATIONS = (
     "CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id)",
     """CREATE INDEX IF NOT EXISTS turns_by_claim ON turns(claim_token)
        WHERE claim_token IS NOT NULL""",
+    # With conversations_by_recipient, lets "sender=? OR recipient=?" skip a table scan.
+    "CREATE INDEX IF NOT EXISTS conversations_by_sender ON conversations(sender)",
+    "CREATE INDEX IF NOT EXISTS invites_by_conversation ON chat_invites(conversation_id)",
 )
 
 QUEUE_EXPIRED = "Deadline elapsed before the recipient claimed the request."
@@ -206,23 +210,43 @@ class Store:
         if path.stat().st_mode & 0o077:
             raise PigeonError("database_permissions", f"Run chmod 600 on {path}.")
         self.path = path
+        # A new connection parses the whole schema on its first query, so each
+        # thread keeps one open.
+        self.idle = threading.local()
         with self.transaction(write=False) as db:
             db.execute("PRAGMA journal_mode=WAL")
             apply_schema(db)
 
-    @contextmanager
-    def transaction(self, *, write: bool = True):
+    def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=1, autocommit=True)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        db = getattr(self.idle, "db", None) or self.connect()
+        self.idle.db = None
+        try:
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
             if write:
                 db.execute("COMMIT")
-        finally:
-            db.close()  # Rolls back on exceptions.
+        except BaseException:
+            try:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+            except sqlite3.Error:
+                db.close()
+            else:
+                self.idle.db = db
+            raise
+        self.idle.db = db
 
     def enroll(self, name: str, *, rotate: bool = False) -> str:
         name = address.validate_python(name)

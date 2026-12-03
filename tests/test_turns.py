@@ -7,7 +7,7 @@ import pytest
 from conftest import ALICE, BOB
 
 from pigeon.client import open_client
-from pigeon.db import LEASE_EXPIRED, QUEUE_EXPIRED, Store
+from pigeon.db import LEASE_EXPIRED, QUEUE_EXPIRED, Store, token_hash
 from pigeon.models import (
     LEASE,
     MAX_FRAME,
@@ -292,3 +292,29 @@ def test_peers_sending_at_once_over_the_relay(relay):
                 assert page["turns"][0]["request"]["id"] == str(accepted.request.id)
 
     asyncio.run(exchange())
+
+
+def test_a_failed_transaction_rolls_back_and_the_connection_keeps_serving(tmp_path):
+    store = Store(tmp_path / "relay.sqlite3")
+    with pytest.raises(RuntimeError):
+        with store.transaction() as db:
+            db.execute("INSERT INTO agents VALUES ('@lost/agent', NULL)")
+            raise RuntimeError
+    # Another connection's write is visible to this thread's reused connection.
+    token = Store(tmp_path / "relay.sqlite3").enroll(ALICE)
+    with store.transaction(write=False) as db:
+        names = {row["address"] for row in db.execute("SELECT address FROM agents")}
+    assert names == {ALICE}
+    store.revoke(ALICE)
+    assert store.authenticate(token_hash(token)) is None
+
+
+def test_session_lookups_use_indexes(tmp_path):
+    store = Store(tmp_path / "relay.sqlite3")
+    with store.transaction(write=False) as db:
+        for sql in (
+            "SELECT id FROM conversations WHERE sender=? OR recipient=?",
+            "SELECT 1 FROM chat_invites WHERE conversation_id=?",
+        ):
+            plan = db.execute("EXPLAIN QUERY PLAN " + sql, ("x",) * sql.count("?")).fetchall()
+            assert not any(row["detail"].startswith("SCAN") for row in plan), plan
