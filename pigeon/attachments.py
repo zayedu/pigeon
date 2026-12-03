@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
-from .client import relay_endpoint
+from .client import http_url
 from .config import Config
 from .models import MAX_ATTACHMENT, PigeonError
 
@@ -19,10 +19,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def transfer(config: Config, path: str, *, data: bytes | None = None):
-    relay = relay_endpoint(config.relay).removesuffix("/v1/ws")
-    url = ("https" if relay.startswith("wss:") else "http") + relay[relay.index(":") :]
     request = Request(
-        url + path,
+        http_url(config.relay) + path,
         data=data,
         headers={
             "Authorization": f"Bearer {config.token}",
