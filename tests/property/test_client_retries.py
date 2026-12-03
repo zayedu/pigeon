@@ -146,6 +146,8 @@ def test_a_retried_submit_creates_exactly_the_one_turn_it_names(faults, message)
             assert turn.request.id == frame.message_id and len(rows) == 1
         # Every attempt carries the same identity and payload.
         assert all(sent == relay.received[0] for sent in relay.received)
+        # Unset optional fields stay off the wire, so relays from before them accept the frame.
+        assert all(None not in sent.values() for sent in relay.received)
 
 
 @given(faults=schedules, queued=st.integers(1, 3))
