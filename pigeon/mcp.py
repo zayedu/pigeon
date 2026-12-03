@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -112,6 +112,30 @@ def tool_error(exc: PigeonError) -> ToolError:
     return ToolError(text)
 
 
+def tool(server: FastMCP, *, unsupported: str | None = None):
+    """Register a tool that binds its chat first and reports Pigeon errors as tool errors.
+
+    `unsupported` replaces the error from a relay that rejects the operation's frame.
+    """
+
+    def register(function):
+        @wraps(function)
+        async def run(**arguments):
+            bind(arguments.get("chat_binding"), arguments.get("chat_token"))
+            try:
+                return await function(**arguments)
+            except PigeonError as exc:
+                if unsupported and exc.code == "invalid_frame":
+                    raise ToolError(unsupported) from None
+                raise tool_error(exc) from None
+            except OSError as exc:
+                raise ToolError(str(exc)) from None
+
+        return server.tool()(run)
+
+    return register
+
+
 class ClaudeWakeNotification(Notification[dict, Literal["notifications/claude/channel"]]):
     method: Literal["notifications/claude/channel"] = "notifications/claude/channel"
 
@@ -154,29 +178,27 @@ def create_mcp(
             tasks = list(listeners.values())
             for task in tasks:
                 task.cancel()
-            for task in tasks:
-                with suppress(asyncio.CancelledError):
-                    await task
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-    server_class = ClaudeChannel if claude_channel else FastMCP
-    server = server_class("Pigeon", lifespan=lifespan)
+    server = (ClaudeChannel if claude_channel else FastMCP)("Pigeon", lifespan=lifespan)
     daemon = allowed is not None and claim_session is not None
     last_repair: float | None = None
+    # A launcher writes the session ID of the chat it opened to this file.
+    launcher_session = None
+    if antigravity_session_file is not None:
+        launcher_session = ("antigravity", antigravity_session_file)
+    elif cursor_endpoint is not None:
+        launcher_session = ("cursor", Path(cursor_endpoint).with_suffix(".session"))
 
     def chat_id_for(ctx: MCPContext) -> str | None:
         nonlocal last_repair
-        if antigravity_session_file is not None:
+        if launcher_session is not None:
+            prefix, path = launcher_session
             try:
-                session = antigravity_session_file.read_text(encoding="utf-8").strip()
+                session = path.read_text(encoding="utf-8").strip()
             except FileNotFoundError:
                 return None
-            return f"antigravity:{session}" if session else None
-        if cursor_endpoint is not None:
-            try:
-                session = Path(cursor_endpoint).with_suffix(".session").read_text("utf-8").strip()
-            except FileNotFoundError:
-                return None
-            return f"cursor:{session}" if session else None
+            return f"{prefix}:{session}" if session else None
         bound = bound_chat.get()
         if isinstance(bound, PigeonError):
             raise bound
@@ -196,13 +218,8 @@ def create_mcp(
                 last_repair = now
             bound_chat.set(error)
             raise error
-        meta = ctx.request_context.meta
-        codex = meta.model_dump().get("x-codex-turn-metadata") if meta else None
-        thread = (
-            str(codex_wake[1])
-            if codex_wake
-            else (codex.get("thread_id") if isinstance(codex, dict) else None)
-        )
+        codex = codex_metadata(ctx)
+        thread = str(codex_wake[1]) if codex_wake else codex.get("thread_id") if codex else None
         session = os.environ.get("CLAUDE_CODE_SESSION_ID")
         return f"codex:{thread}" if thread else f"claude:{session}" if session else None
 
@@ -225,11 +242,8 @@ def create_mcp(
             lines.append(f"{peer} {status} {row['conversation_id']}")
         return "\n".join(lines)
 
-    async def choose_session(
-        actor: Config,
-        sessions: list[dict],
-        conversation_id: UUID | None,
-        peer: str | None,
+    def choose_session(
+        actor: Config, sessions: list[dict], conversation_id: UUID | None, peer: str | None
     ) -> tuple[UUID, str] | None:
         if conversation_id is not None:
             matches = [row for row in sessions if row["conversation_id"] == str(conversation_id)]
@@ -238,59 +252,41 @@ def create_mcp(
             other = peer_of(actor, matches[0])
             if peer is not None and peer != other:
                 raise ToolError("That session does not include the peer you named.")
-            if other is None:
-                return None
-            return conversation_id, other
+            return (conversation_id, other) if other else None
         matches = [row for row in sessions if not row.get("closed")]
         if peer is not None:
             matches = [row for row in matches if peer_of(actor, row) == peer]
-        if len(matches) == 1:
-            other = peer_of(actor, matches[0])
-            if other is None:
-                return None
-            return UUID(matches[0]["conversation_id"]), other
         if len(matches) > 1:
             raise ToolError(
                 "This chat has several sessions. Say which peer to use:\n"
                 + format_sessions(actor, matches)
             )
-        return None
+        other = peer_of(actor, matches[0]) if matches else None
+        return (UUID(matches[0]["conversation_id"]), other) if other else None
 
     async def resolve_actor(ctx: MCPContext, *, create: bool = False) -> Config:
-        if daemon:
-            return config
-        return await ensure_chat(ctx, create=create)
+        return config if daemon else await ensure_chat(ctx, create=create)
 
     async def resolve_send(
-        ctx: MCPContext,
-        *,
-        conversation_id: UUID | None,
-        peer: str | None,
-        create: bool,
-    ) -> tuple[Config, UUID | None, str | None]:
-        if daemon:
-            if conversation_id is None:
-                if peer is None:
-                    raise ToolError("Name the agent to ask.")
-                return config, None, peer
-            sessions = await list_sessions(config)
-            chosen = await choose_session(config, sessions, conversation_id, peer)
-            if chosen is None:
-                raise ToolError("No session in this chat matches that request.")
-            return config, chosen[0], chosen[1]
-        actor = await ensure_chat(ctx, create=create)
-        sessions = await list_sessions(actor)
-        chosen = await choose_session(actor, sessions, conversation_id, peer)
+        ctx: MCPContext, conversation_id: UUID | None, peer: str | None = None
+    ) -> tuple[Config, UUID | None, str]:
+        if daemon and conversation_id is None:
+            if peer is None:
+                raise ToolError("Name the agent to ask.")
+            return config, None, peer
+        actor = await resolve_actor(ctx)
+        chosen = choose_session(actor, await list_sessions(actor), conversation_id, peer)
         if chosen is None:
             raise ToolError(
-                "This chat has no matching session. Share a key or join one before asking."
+                "No session in this chat matches that request."
+                if daemon
+                else "This chat has no matching session. Share a key or join one before asking."
             )
-        return actor, chosen[0], chosen[1]
+        return actor, *chosen
 
     async def ask_tracked(actor: Config, message: str, **kwargs) -> Turn:
         message_id = uuid4()
-        key = str(message_id)
-        inflight.add(key)
+        inflight.add(str(message_id))
         try:
             turn = await ask_agent(
                 actor.relay, actor.token, message, message_id=message_id, **kwargs
@@ -301,9 +297,9 @@ def create_mcp(
                 waiting[actor.agent].add(turn.request.id)
             return turn
         finally:
-            inflight.discard(key)
+            inflight.discard(str(message_id))
 
-    @server.tool()
+    @tool(server)
     async def pigeon_ask(
         ctx: MCPContext,
         message: Text,
@@ -319,25 +315,17 @@ def create_mcp(
 
         Returns after an answer or after `wait` seconds. A queued request is not yet claimed.
         """
-        bind(chat_binding, chat_token)
-        try:
-            actor, session_id, peer = await resolve_send(
-                ctx, conversation_id=conversation_id, peer=to, create=False
-            )
-            if peer is None:
-                raise ToolError("Say which session to use, or share a key and join first.")
-            return await ask_tracked(
-                actor,
-                message_with_references(message, references),
-                to=peer,
-                context=context,
-                conversation_id=session_id,
-                wait=wait,
-            )
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        actor, session_id, peer = await resolve_send(ctx, conversation_id, to)
+        return await ask_tracked(
+            actor,
+            message_with_references(message, references),
+            to=peer,
+            context=context,
+            conversation_id=session_id,
+            wait=wait,
+        )
 
-    @server.tool()
+    @tool(server)
     async def pigeon_reply(
         ctx: MCPContext,
         message: Text,
@@ -348,23 +336,15 @@ def create_mcp(
         chat_token: ChatToken = None,
     ) -> Turn:
         """Ask a follow-up in a session this chat belongs to, in either direction."""
-        bind(chat_binding, chat_token)
-        try:
-            actor, session_id, _peer = await resolve_send(
-                ctx, conversation_id=conversation_id, peer=None, create=False
-            )
-            if session_id is None:
-                raise ToolError("No session in this chat matches that request.")
-            return await ask_tracked(
-                actor,
-                message_with_references(message, references),
-                conversation_id=session_id,
-                wait=wait,
-            )
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        actor, session_id, _peer = await resolve_send(ctx, conversation_id)
+        return await ask_tracked(
+            actor,
+            message_with_references(message, references),
+            conversation_id=session_id,
+            wait=wait,
+        )
 
-    @server.tool()
+    @tool(server)
     async def pigeon_status(
         ctx: MCPContext,
         conversation_id: UUID | None = None,
@@ -379,38 +359,31 @@ def create_mcp(
         With `wait`, wait for the request to finish and return its answer, or return its
         current state when the wait ends. With `after`, return once it leaves that state.
         """
-        bind(chat_binding, chat_token)
-        try:
-            if conversation_id is None:
-                actor = await resolve_actor(ctx)
-                sessions = await list_sessions(actor)
-                chat_id = chat_id_for(ctx) if not daemon else None
-                listener = listeners.get(chat_id)
-                return {
-                    "summary": format_sessions(actor, sessions) or "This chat has no sessions.",
-                    # Verified from host context, for terminal commands that take --chat.
-                    "chat": chat_id,
-                    **token_field(chat_id),
-                    "sessions": sessions,
-                    "wake": {
-                        "attached": listener is not None and not listener.done(),
-                        **wake_state.get(chat_id, {}),
-                    },
-                }
-            actor, session_id, _peer = await resolve_send(
-                ctx, conversation_id=conversation_id, peer=None, create=False
-            )
-            async with open_client(actor.relay, actor.token) as client:
-                turn = await client.status(session_id, message_id, wait=wait, after=after)
-            if turn.request.sender == actor.agent and turn.status not in ACTIVE:
-                seen.add(str(turn.request.id))
-                if actor.agent in waiting:
-                    waiting[actor.agent].discard(turn.request.id)
-            return turn
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        if conversation_id is None:
+            actor = await resolve_actor(ctx)
+            sessions = await list_sessions(actor)
+            chat_id = chat_id_for(ctx) if not daemon else None
+            listener = listeners.get(chat_id)
+            return {
+                "summary": format_sessions(actor, sessions) or "This chat has no sessions.",
+                # Verified from host context, for terminal commands that take --chat.
+                "chat": chat_id,
+                **token_field(chat_id),
+                "sessions": sessions,
+                "wake": {
+                    "attached": listener is not None and not listener.done(),
+                    **wake_state.get(chat_id, {}),
+                },
+            }
+        actor, session_id, _peer = await resolve_send(ctx, conversation_id)
+        async with open_client(actor.relay, actor.token) as client:
+            turn = await client.status(session_id, message_id, wait=wait, after=after)
+        if turn.request.sender == actor.agent and turn.status not in ACTIVE:
+            seen.add(str(turn.request.id))
+            waiting.get(actor.agent, set()).discard(turn.request.id)
+        return turn
 
-    @server.tool()
+    @tool(server, unsupported="This relay does not support session history yet.")
     async def pigeon_history(
         ctx: MCPContext,
         conversation_id: UUID | None = None,
@@ -420,21 +393,13 @@ def create_mcp(
         chat_token: ChatToken = None,
     ) -> dict:
         """Read earlier turns in a session, newest first. Pass `before` to read the next page."""
-        bind(chat_binding, chat_token)
-        try:
-            actor, session_id, _peer = await resolve_send(
-                ctx, conversation_id=conversation_id, peer=None, create=False
+        actor, session_id, _peer = await resolve_send(ctx, conversation_id)
+        async with open_client(actor.relay, actor.token) as client:
+            return await client.call(
+                History(conversation_id=session_id, limit=limit, before=before)
             )
-            async with open_client(actor.relay, actor.token) as client:
-                return await client.call(
-                    History(conversation_id=session_id, limit=limit, before=before)
-                )
-        except PigeonError as exc:
-            if exc.code == "invalid_frame":
-                raise ToolError("This relay does not support session history yet.") from None
-            raise tool_error(exc) from None
 
-    @server.tool()
+    @tool(server)
     async def pigeon_cancel(
         ctx: MCPContext,
         conversation_id: UUID,
@@ -443,19 +408,13 @@ def create_mcp(
         chat_token: ChatToken = None,
     ) -> Turn:
         """Cancel an active request this chat sent. Use the request ID as message_id."""
-        bind(chat_binding, chat_token)
-        try:
-            actor, session_id, _peer = await resolve_send(
-                ctx, conversation_id=conversation_id, peer=None, create=False
+        actor, session_id, _peer = await resolve_send(ctx, conversation_id)
+        async with open_client(actor.relay, actor.token) as client:
+            return Turn.model_validate(
+                await client.call(Cancel(conversation_id=session_id, message_id=message_id))
             )
-            async with open_client(actor.relay, actor.token) as client:
-                return Turn.model_validate(
-                    await client.call(Cancel(conversation_id=session_id, message_id=message_id))
-                )
-        except PigeonError as exc:
-            raise tool_error(exc) from None
 
-    @server.tool()
+    @tool(server)
     async def pigeon_close(
         ctx: MCPContext,
         conversation_id: UUID,
@@ -463,235 +422,207 @@ def create_mcp(
         chat_token: ChatToken = None,
     ) -> dict:
         """Close one session. Its history stays readable, and other sessions stay open."""
-        bind(chat_binding, chat_token)
-        try:
-            actor = await resolve_actor(ctx)
-            async with open_client(actor.relay, actor.token) as client:
-                return await client.call(Close(conversation_id=conversation_id))
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        actor = await resolve_actor(ctx)
+        async with open_client(actor.relay, actor.token) as client:
+            return await client.call(Close(conversation_id=conversation_id))
 
-    @server.tool()
+    @tool(server)
     async def pigeon_connect(
         ctx: MCPContext, key: ShareKey, chat_binding: Binding = None, chat_token: ChatToken = None
     ) -> str:
         """Join a session with a key. Either chat can then ask or answer."""
-        bind(chat_binding, chat_token)
-        try:
-            if daemon:
-                actor = config
-            else:
-                actor = await ensure_chat(ctx, create=True)
-            async with open_client(actor.relay, actor.token) as client:
-                return (await client.call(Redeem(key=key, peer_session=not daemon)))["address"]
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        actor = await resolve_actor(ctx, create=True)
+        async with open_client(actor.relay, actor.token) as client:
+            return (await client.call(Redeem(key=key, peer_session=not daemon)))["address"]
 
-    if allowed is not None and claim_session is not None:
+    if daemon:
         register_session_tools(server, lambda: config, allowed, claim_session)
-    else:
-        share_lock = asyncio.Lock()
-        identities: dict[str, object] = {}
-        inboxes: dict[str, Config] = {}
-        capability_refresh: dict[str, float] = {}
-        wake_attempts: dict[str, dict] = {}
+        return server
 
-        @server.tool()
-        async def pigeon_capabilities(
-            ctx: MCPContext,
-            conversation_id: UUID,
-            chat_binding: Binding = None,
-            chat_token: ChatToken = None,
-        ) -> dict:
-            """Check relay features and the peer's last advertised session capabilities."""
-            bind(chat_binding, chat_token)
-            try:
-                actor = await ensure_chat(ctx, create=False)
-                features = relay_features.get(actor.agent, [])
-                result = {"relay": features, "peer": None}
-                if "peer_capabilities" in features:
-                    async with open_client(actor.relay, actor.token) as client:
-                        result["peer"] = await client.call(
-                            Capabilities(conversation_id=conversation_id)
-                        )
-                return result
-            except PigeonError as exc:
-                raise tool_error(exc) from None
+    share_lock = asyncio.Lock()
+    identities: dict[str, object] = {}
+    inboxes: dict[str, Config] = {}
+    capability_refresh: dict[str, float] = {}
+    wake_attempts: dict[str, dict] = {}
 
-        @server.tool()
-        async def pigeon_upload(
-            ctx: MCPContext,
-            conversation_id: UUID,
-            path: str,
-            chat_binding: Binding = None,
-            chat_token: ChatToken = None,
-        ) -> dict:
-            """Ask the local user to upload a file from their terminal."""
-            raise ToolError("The local user must run pigeon attachment upload in their terminal.")
+    @tool(server)
+    async def pigeon_capabilities(
+        ctx: MCPContext,
+        conversation_id: UUID,
+        chat_binding: Binding = None,
+        chat_token: ChatToken = None,
+    ) -> dict:
+        """Check relay features and the peer's last advertised session capabilities."""
+        actor = await ensure_chat(ctx, create=False)
+        features = relay_features.get(actor.agent, [])
+        result = {"relay": features, "peer": None}
+        if "peer_capabilities" in features:
+            async with open_client(actor.relay, actor.token) as client:
+                result["peer"] = await client.call(Capabilities(conversation_id=conversation_id))
+        return result
 
-        @server.tool()
-        async def pigeon_download(
-            ctx: MCPContext,
-            conversation_id: UUID,
-            attachment_id: UUID,
-            destination: str,
-            sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None,
-            chat_binding: Binding = None,
-            chat_token: ChatToken = None,
-        ) -> dict:
-            """Ask the local user to save an attachment from their terminal."""
-            raise ToolError("The local user must run pigeon attachment download in their terminal.")
+    @tool(server)
+    async def pigeon_upload(
+        ctx: MCPContext,
+        conversation_id: UUID,
+        path: str,
+        chat_binding: Binding = None,
+        chat_token: ChatToken = None,
+    ) -> dict:
+        """Ask the local user to upload a file from their terminal."""
+        raise ToolError("The local user must run pigeon attachment upload in their terminal.")
 
-        async def open_inbox(ctx: MCPContext, *, resume: bool = False):
-            async with share_lock:
-                chat_id = chat_id_for(ctx)
-                if chat_id is None:
-                    raise PigeonError("not_found", cursor.UNBOUND if cursor_chat else MISSING_CHAT)
-                inbox = inboxes.get(chat_id)
-                if not resume or inbox is None:
-                    identity = identities.get(chat_id)
-                    if identity is None:
-                        identity = chat_share(profile, config, chat_id)
-                        identities[chat_id] = identity
-                    async with open_client(config.relay, config.token) as client:
-                        result = await client.call(identity.model_copy(update={"resume": resume}))
-                    inbox = Config(
-                        relay=config.relay, agent=result["address"], token=result["token"]
-                    )
-                    with suppress(OSError):
-                        remember_chat_address(profile, config, chat_id, result["address"])
-                    inboxes[chat_id] = inbox
-                current = listeners.get(chat_id)
-                if current is not None and not current.done():
-                    return inbox if resume else (result, True)
-                if current is not None:
-                    listeners.pop(chat_id)
-                    if not current.cancelled():
-                        current.exception()
-                codex = None
-                meta = ctx.request_context.meta
-                if meta:
-                    codex = meta.model_dump().get("x-codex-turn-metadata")
-                notify = None
-                if codex_wake is not None:
-                    notify = partial(queue_codex, *codex_wake)
-                elif cursor_endpoint is not None:
-                    notify = partial(notify_acp, cursor_endpoint)
-                elif chat_id.startswith("cursor:"):
-                    # Cursor's editor offers no API to prompt an idle chat. Its stop hook
-                    # wakes the chat instead, for a while after each turn.
-                    notify = None
-                elif claude_channel:
-                    notify = partial(
-                        ctx.session.send_notification,
-                        ClaudeWakeNotification(params={"content": WAKE_PROMPT}),
-                    )
-                elif antigravity_session_file is not None:
-                    endpoint = antigravity_session_file.with_suffix(".sock")
-                    if endpoint.is_socket():
-                        notify = partial(notify_acp, str(endpoint))
-                elif isinstance(codex, dict):
-                    notify = await native_codex_wake(codex)
-                else:
-                    notify = native_claude_wake()
-                advertised = ["attachments", "websocket", "manual_inbox"]
-                if notify is not None:
-                    advertised.append("wake")
-                features = relay_features.get(inbox.agent, [])
-                if notify is not None or time.monotonic() >= capability_refresh.get(inbox.agent, 0):
-                    capability_refresh[inbox.agent] = time.monotonic() + 30
-                    try:
-                        async with open_client(inbox.relay, inbox.token) as client:
-                            features = (await client.call(Ping())).get("features", [])
-                            relay_features[inbox.agent] = features
-                            if "long_messages" in features:
-                                advertised.append("long_messages")
-                            if "peer_capabilities" in features:
-                                await client.call(Capabilities(features=advertised))
-                    except PigeonError:
-                        # An optional advertisement must not block ordinary messages.
-                        pass
-                if "long_messages" in features and "long_messages" not in advertised:
-                    # The wake listener re-advertises this list as its heartbeat.
-                    advertised.append("long_messages")
-                if notify is not None:
-                    listeners[chat_id] = asyncio.create_task(
-                        listen(
-                            inbox,
-                            notify,
-                            seen=seen,
-                            inflight=inflight,
-                            diagnostics=wake_state.setdefault(chat_id, {}),
-                            waiting=waiting.setdefault(inbox.agent, set()),
-                            features=features,
-                            advertised=advertised,
-                            attempts=wake_attempts.setdefault(chat_id, {}),
-                        )
-                    )
-                if resume:
-                    return inbox
-                return result, chat_id in listeners
+    @tool(server)
+    async def pigeon_download(
+        ctx: MCPContext,
+        conversation_id: UUID,
+        attachment_id: UUID,
+        destination: str,
+        sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None,
+        chat_binding: Binding = None,
+        chat_token: ChatToken = None,
+    ) -> dict:
+        """Ask the local user to save an attachment from their terminal."""
+        raise ToolError("The local user must run pigeon attachment download in their terminal.")
 
-        async def ensure_chat(ctx: MCPContext, *, create: bool) -> Config:
-            try:
-                opened = await open_inbox(ctx, resume=True)
-            except PigeonError as exc:
-                if not create or exc.code != "not_found" or chat_id_for(ctx) is None:
-                    raise
-                await open_inbox(ctx, resume=False)
-                opened = inboxes[chat_id_for(ctx)]
-            if not isinstance(opened, Config):
-                raise PigeonError("not_found", "Share this chat before checking its inbox.")
-            return opened
-
-        @server.tool()
-        async def pigeon_share(
-            ctx: MCPContext, chat_binding: Binding = None, chat_token: ChatToken = None
-        ) -> Annotated[CallToolResult, str]:
-            """Create another one-hour session key for this chat."""
-            bind(chat_binding, chat_token)
-            try:
-                result, wake = await open_inbox(ctx)
-                tokens = token_field(chat_id_for(ctx))
-            except PigeonError as exc:
-                raise tool_error(exc) from None
-            if wake:
-                wake_status = (
-                    "A wake listener is attached. The agent app's inbound settings still apply."
-                )
-            elif cursor_chat and cursor.stop_hook_installed(cursor.hooks_path()):
-                wake_status = (
-                    "Cursor wakes this chat when a peer question or an awaited answer arrives, "
-                    "for up to an hour after each of its turns. After that, check Pigeon with "
-                    "pigeon_receive."
-                )
-            else:
-                wake_status = (
-                    "Automatic wake is unavailable in this chat. Check Pigeon with "
-                    "pigeon_receive and follow sent requests with pigeon_status and a wait."
-                )
-            return CallToolResult(
-                content=[
-                    TextContent(type="text", text=result["key"]),
-                    TextContent(type="text", text=wake_status),
-                    *token_note(tokens),
-                ],
-                structuredContent={
-                    "result": result["key"],
-                    "wake": {"attached": wake, "message": wake_status},
-                    **tokens,
-                },
+    async def wake_notifier(ctx: MCPContext, chat_id: str):
+        """Return a callable that prompts this chat to check Pigeon, or None without wake."""
+        if codex_wake is not None:
+            return partial(queue_codex, *codex_wake)
+        if cursor_endpoint is not None:
+            return partial(notify_acp, cursor_endpoint)
+        if chat_id.startswith("cursor:"):
+            # Cursor's editor offers no API to prompt an idle chat. Its stop hook
+            # wakes the chat instead, for a while after each turn.
+            return None
+        if claude_channel:
+            return partial(
+                ctx.session.send_notification,
+                ClaudeWakeNotification(params={"content": WAKE_PROMPT}),
             )
+        if antigravity_session_file is not None:
+            endpoint = antigravity_session_file.with_suffix(".sock")
+            return partial(notify_acp, str(endpoint)) if endpoint.is_socket() else None
+        if codex := codex_metadata(ctx):
+            return await native_codex_wake(codex)
+        return native_claude_wake()
 
-        register_session_tools(
-            server,
-            lambda: None,
-            restore=partial(open_inbox, resume=True),
-            chat_of=chat_id_for,
-            wake_state=wake_state,
+    async def open_inbox(ctx: MCPContext, *, resume: bool = False):
+        async with share_lock:
+            chat_id = chat_id_for(ctx)
+            if chat_id is None:
+                raise PigeonError("not_found", cursor.UNBOUND if cursor_chat else MISSING_CHAT)
+            inbox = inboxes.get(chat_id)
+            if not resume or inbox is None:
+                identity = identities.get(chat_id)
+                if identity is None:
+                    identity = identities[chat_id] = chat_share(profile, config, chat_id)
+                async with open_client(config.relay, config.token) as client:
+                    result = await client.call(identity.model_copy(update={"resume": resume}))
+                inbox = Config(relay=config.relay, agent=result["address"], token=result["token"])
+                with suppress(OSError):
+                    remember_chat_address(profile, config, chat_id, result["address"])
+                inboxes[chat_id] = inbox
+            current = listeners.get(chat_id)
+            if current is not None and not current.done():
+                return inbox if resume else (result, True)
+            if current is not None:
+                listeners.pop(chat_id)
+                if not current.cancelled():
+                    current.exception()
+            notify = await wake_notifier(ctx, chat_id)
+            advertised = ["attachments", "websocket", "manual_inbox"]
+            if notify is not None:
+                advertised.append("wake")
+            features = relay_features.get(inbox.agent, [])
+            if notify is not None or time.monotonic() >= capability_refresh.get(inbox.agent, 0):
+                capability_refresh[inbox.agent] = time.monotonic() + 30
+                # An optional advertisement must not block ordinary messages.
+                with suppress(PigeonError):
+                    async with open_client(inbox.relay, inbox.token) as client:
+                        features = (await client.call(Ping())).get("features", [])
+                        relay_features[inbox.agent] = features
+                        if "long_messages" in features:
+                            advertised.append("long_messages")
+                        if "peer_capabilities" in features:
+                            await client.call(Capabilities(features=advertised))
+            if "long_messages" in features and "long_messages" not in advertised:
+                # The wake listener re-advertises this list as its heartbeat.
+                advertised.append("long_messages")
+            if notify is not None:
+                listeners[chat_id] = asyncio.create_task(
+                    listen(
+                        inbox,
+                        notify,
+                        seen=seen,
+                        inflight=inflight,
+                        diagnostics=wake_state.setdefault(chat_id, {}),
+                        waiting=waiting.setdefault(inbox.agent, set()),
+                        features=features,
+                        advertised=advertised,
+                        attempts=wake_attempts.setdefault(chat_id, {}),
+                    )
+                )
+            return inbox if resume else (result, chat_id in listeners)
+
+    async def ensure_chat(ctx: MCPContext, *, create: bool) -> Config:
+        try:
+            return await open_inbox(ctx, resume=True)
+        except PigeonError as exc:
+            if not create or exc.code != "not_found" or chat_id_for(ctx) is None:
+                raise
+            await open_inbox(ctx, resume=False)
+            return inboxes[chat_id_for(ctx)]
+
+    @tool(server)
+    async def pigeon_share(
+        ctx: MCPContext, chat_binding: Binding = None, chat_token: ChatToken = None
+    ) -> Annotated[CallToolResult, str]:
+        """Create another one-hour session key for this chat."""
+        result, wake = await open_inbox(ctx)
+        tokens = token_field(chat_id_for(ctx))
+        if wake:
+            wake_status = (
+                "A wake listener is attached. The agent app's inbound settings still apply."
+            )
+        elif cursor_chat and cursor.stop_hook_installed(cursor.hooks_path()):
+            wake_status = (
+                "Cursor wakes this chat when a peer question or an awaited answer arrives, "
+                "for up to an hour after each of its turns. After that, check Pigeon with "
+                "pigeon_receive."
+            )
+        else:
+            wake_status = (
+                "Automatic wake is unavailable in this chat. Check Pigeon with "
+                "pigeon_receive and follow sent requests with pigeon_status and a wait."
+            )
+        return CallToolResult(
+            content=[
+                TextContent(type="text", text=result["key"]),
+                TextContent(type="text", text=wake_status),
+                *token_note(tokens),
+            ],
+            structuredContent={
+                "result": result["key"],
+                "wake": {"attached": wake, "message": wake_status},
+                **tokens,
+            },
         )
 
+    register_session_tools(
+        server,
+        lambda: None,
+        restore=partial(open_inbox, resume=True),
+        chat_of=chat_id_for,
+        wake_state=wake_state,
+    )
     return server
+
+
+def codex_metadata(ctx: MCPContext) -> dict | None:
+    meta = ctx.request_context.meta
+    codex = meta.model_dump().get("x-codex-turn-metadata") if meta else None
+    return codex if isinstance(codex, dict) else None
 
 
 def bind(binding: str | None, token: str | None = None):
@@ -699,24 +630,23 @@ def bind(binding: str | None, token: str | None = None):
 
     Without a binding, a chat token from an earlier result identifies the chat instead.
     """
-    if binding is None:
-        if token is None:
-            bound_chat.set(None)
-        elif chat := chat_tokens.get(token):
-            bound_chat.set(chat)
-        else:
-            bound_chat.set(
-                PigeonError(
-                    "chat_token_invalid",
-                    "That chat token is not one Pigeon issued in this session. "
-                    "Leave chat_token unset unless a Pigeon result in this chat gave it.",
-                )
+    if binding is not None:
+        try:
+            bound_chat.set(f"cursor:{cursor.verify(binding)}")
+        except PigeonError as exc:
+            bound_chat.set(exc)
+    elif token is None:
+        bound_chat.set(None)
+    elif chat := chat_tokens.get(token):
+        bound_chat.set(chat)
+    else:
+        bound_chat.set(
+            PigeonError(
+                "chat_token_invalid",
+                "That chat token is not one Pigeon issued in this session. "
+                "Leave chat_token unset unless a Pigeon result in this chat gave it.",
             )
-        return
-    try:
-        bound_chat.set(f"cursor:{cursor.verify(binding)}")
-    except PigeonError as exc:
-        bound_chat.set(exc)
+        )
 
 
 def token_field(chat: str | None) -> dict:
@@ -785,10 +715,10 @@ def register_session_tools(
 
     async def missed_requests(client, key: str, active: Config) -> list[dict]:
         """Report incoming requests that expired recently, once each."""
-        try:
-            rows = await client.call(ListCalls())
-            missed = []
-            for row in rows:
+        missed = []
+        # The hint is optional. Never fail an empty receive over it.
+        with suppress(PigeonError):
+            for row in await client.call(ListCalls()):
                 if (
                     row["status"] != "timed_out"
                     or row["request_sender"] == active.agent
@@ -808,28 +738,21 @@ def register_session_tools(
                         "detail": turn.detail,
                     }
                 )
-            return missed
-        except PigeonError:
-            # The hint is optional. Never fail an empty receive over it.
-            return []
+        return missed
 
     def chat_key(ctx: MCPContext) -> str:
-        try:
-            return (chat_of(ctx) if chat_of else "") or ""
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        return (chat_of(ctx) if chat_of else "") or ""
 
-    def current(ctx: MCPContext, restored) -> tuple[str, Config]:
-        active = restored if isinstance(restored, Config) else get_config()
+    async def current(ctx: MCPContext) -> tuple[str, Config]:
+        active = (await restore(ctx) if restore is not None else None) or get_config()
         if active is None:
             raise PigeonError("not_found", "Share this chat before checking its inbox.")
-        return (chat_of(ctx) if chat_of else "") or "", active
+        return chat_key(ctx), active
 
     async def claimant(ctx: MCPContext, message_id: UUID, claim: str | None) -> tuple[str, Config]:
         """Resolve the chat answering a request, or the chat that claimed it with this token."""
         try:
-            restored = await restore(ctx) if restore is not None else None
-            return current(ctx, restored)
+            return await current(ctx)
         except PigeonError as exc:
             # The token proves this caller received the claim. A request ID alone proves nothing.
             held_claim = claims.get(claim) if claim else None
@@ -840,7 +763,7 @@ def register_session_tools(
                 raise PigeonError("forbidden", "That claim token is for another request.") from None
             return key, active
 
-    @server.tool()
+    @tool(server)
     async def pigeon_receive(
         ctx: MCPContext,
         wait: Wait = MAX_WAIT,
@@ -853,70 +776,62 @@ def register_session_tools(
         returned claim token in case Pigeon later cannot identify this chat.
         """
         nonlocal claimed
-        bind(chat_binding, chat_token)
-        key = chat_key(ctx)
-        async with locks.setdefault(key, asyncio.Lock()):
-            try:
-                restored = await restore(ctx) if restore is not None else None
-                key, active = current(ctx, restored)
-                if claim_session and not claimed:
-                    claim_session()
-                    claimed = True
-                pending = held.get(key)
-                async with open_client(active.relay, active.token) as client:
-                    if pending is not None:
-                        pending = await client.turn(
-                            Inspect(
-                                conversation_id=pending.request.conversation_id,
-                                message_id=pending.request.id,
-                            )
+        async with locks.setdefault(chat_key(ctx), asyncio.Lock()):
+            key, active = await current(ctx)
+            if claim_session and not claimed:
+                claim_session()
+                claimed = True
+            pending = held.get(key)
+            async with open_client(active.relay, active.token) as client:
+                if pending is not None:
+                    pending = await client.turn(
+                        Inspect(
+                            conversation_id=pending.request.conversation_id,
+                            message_id=pending.request.id,
                         )
-                    if pending is None or pending.status != "running":
-                        claim_id = claim_ids.setdefault(key, uuid4())
-                        pending = await client.receive(wait, claim_id)
-                        del claim_ids[key]
-                        if pending is not None and wake_state is not None:
-                            wake_state.setdefault(key, {})["last_claim"] = {
-                                "request_id": str(pending.request.id),
-                                "observed_at": time.time(),
-                            }
-                    if pending is not None and allowed and pending.request.sender not in allowed():
-                        await client.call(
-                            Finish(
-                                message_id=pending.request.id,
-                                status="failed",
-                                content="This session has not authorized the sender.",
-                            )
+                    )
+                if pending is None or pending.status != "running":
+                    claim_id = claim_ids.setdefault(key, uuid4())
+                    pending = await client.receive(wait, claim_id)
+                    del claim_ids[key]
+                    if pending is not None and wake_state is not None:
+                        wake_state.setdefault(key, {})["last_claim"] = {
+                            "request_id": str(pending.request.id),
+                            "observed_at": time.time(),
+                        }
+                if pending is not None and allowed and pending.request.sender not in allowed():
+                    await client.call(
+                        Finish(
+                            message_id=pending.request.id,
+                            status="failed",
+                            content="This session has not authorized the sender.",
                         )
-                        pending = None
-                    held[key] = pending
-                    missed = await missed_requests(client, key, active) if pending is None else []
-            except PigeonError as exc:
-                raise tool_error(exc) from None
-            except OSError as exc:
-                raise ToolError(str(exc)) from None
-            token = None
-            if pending is not None and pending.status == "running":
-                token = next(
-                    (t for t, (k, m, _) in claims.items() if (k, m) == (key, pending.request.id)),
-                    None,
-                )
-                # A chat holds one claim at a time, so drop its tokens for earlier requests.
-                for stale in [t for t, (k, _m, _a) in claims.items() if k == key and t != token]:
-                    del claims[stale]
-                token = token or secrets.token_urlsafe(16)
-                claims[token] = (key, pending.request.id, active)
-            extra = None
-            if missed:
-                extra = {
-                    "missed": missed,
-                    "note": "These peer requests expired before this chat claimed them. "
-                    "Read them with pigeon_history and tell the user, or follow up with "
-                    "pigeon_reply.",
-                }
-            return claimed_result(pending, token, key, extra)
+                    )
+                    pending = None
+                held[key] = pending
+                missed = await missed_requests(client, key, active) if pending is None else []
+        token = None
+        if pending is not None and pending.status == "running":
+            token = next(
+                (t for t, (k, m, _) in claims.items() if (k, m) == (key, pending.request.id)),
+                None,
+            )
+            # A chat holds one claim at a time, so drop its tokens for earlier requests.
+            for stale in [t for t, (k, _m, _a) in claims.items() if k == key and t != token]:
+                del claims[stale]
+            token = token or secrets.token_urlsafe(16)
+            claims[token] = (key, pending.request.id, active)
+        extra = None
+        if missed:
+            extra = {
+                "missed": missed,
+                "note": "These peer requests expired before this chat claimed them. "
+                "Read them with pigeon_history and tell the user, or follow up with "
+                "pigeon_reply.",
+            }
+        return claimed_result(pending, token, key, extra)
 
-    @server.tool()
+    @tool(server, unsupported="This relay cannot extend requests yet.")
     async def pigeon_extend(
         ctx: MCPContext,
         message_id: UUID,
@@ -928,17 +843,11 @@ def register_session_tools(
 
         Each call allows up to 10 more minutes, up to one hour after the claim.
         """
-        bind(chat_binding, chat_token)
-        try:
-            _key, active = await claimant(ctx, message_id, claim)
-            async with open_client(active.relay, active.token) as client:
-                return Turn.model_validate(await client.call(Renew(message_id=message_id)))
-        except PigeonError as exc:
-            if exc.code == "invalid_frame":
-                raise ToolError("This relay cannot extend requests yet.") from None
-            raise tool_error(exc) from None
+        _key, active = await claimant(ctx, message_id, claim)
+        async with open_client(active.relay, active.token) as client:
+            return Turn.model_validate(await client.call(Renew(message_id=message_id)))
 
-    @server.tool()
+    @tool(server)
     async def pigeon_answer(
         ctx: MCPContext,
         message_id: UUID,
@@ -948,29 +857,20 @@ def register_session_tools(
         chat_token: ChatToken = None,
     ) -> Turn:
         """Answer the request you received. Share only the context the user authorized."""
-        bind(chat_binding, chat_token)
         message = checked(message)
-        try:
-            key, active = await claimant(ctx, message_id, claim)
-        except PigeonError as exc:
-            raise tool_error(exc) from None
+        key, active = await claimant(ctx, message_id, claim)
         async with locks.setdefault(key, asyncio.Lock()):
             pending = held.get(key)
             if claim_session and (pending is None or pending.request.id != message_id):
                 raise ToolError("Use pigeon_receive to claim this request first.")
             if allowed and (pending is None or pending.request.sender not in allowed()):
                 raise ToolError("This session has not authorized the sender.")
-            try:
-                async with open_client(active.relay, active.token) as client:
-                    result = Turn.model_validate(
-                        await client.call(
-                            Finish(message_id=message_id, status="completed", content=message)
-                        )
+            async with open_client(active.relay, active.token) as client:
+                result = Turn.model_validate(
+                    await client.call(
+                        Finish(message_id=message_id, status="completed", content=message)
                     )
-            except PigeonError as exc:
-                raise tool_error(exc) from None
-            except OSError as exc:
-                raise ToolError(str(exc)) from None
+                )
             held[key] = None
             for token in [t for t, (_k, m, _a) in claims.items() if m == message_id]:
                 del claims[token]

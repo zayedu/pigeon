@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -127,8 +128,13 @@ MIGRATIONS = (
     "CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id)",
     """CREATE INDEX IF NOT EXISTS turns_by_claim ON turns(claim_token)
        WHERE claim_token IS NOT NULL""",
+    # With conversations_by_recipient, lets "sender=? OR recipient=?" skip a table scan.
+    "CREATE INDEX IF NOT EXISTS conversations_by_sender ON conversations(sender)",
+    "CREATE INDEX IF NOT EXISTS invites_by_conversation ON chat_invites(conversation_id)",
 )
 
+INVALID_KEY = "This session key is invalid, expired, or in use."
+UNAVAILABLE = "Recipient is unavailable or has not allowed you."
 QUEUE_EXPIRED = "Deadline elapsed before the recipient claimed the request."
 LEASE_EXPIRED = "Execution lease elapsed before an answer. Execution outcome is unknown."
 
@@ -164,6 +170,18 @@ def apply_schema(db):
         except (sqlite3.OperationalError, ValueError) as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
+
+
+def turn_by_id(db, message_id: str) -> dict:
+    return render_turn(db.execute(TURN + " WHERE t.id=?", (message_id,)).fetchone())
+
+
+def advertisement(db, agent: str):
+    """The chat's advertised features and their expiry, or None."""
+    row = db.execute(
+        "SELECT features, expires_at FROM chat_capabilities WHERE agent=?", (agent,)
+    ).fetchone()
+    return (json.loads(row["features"]), row["expires_at"]) if row else None
 
 
 def render_turn(row: sqlite3.Row) -> dict:
@@ -206,23 +224,43 @@ class Store:
         if path.stat().st_mode & 0o077:
             raise PigeonError("database_permissions", f"Run chmod 600 on {path}.")
         self.path = path
+        # A new connection parses the whole schema on its first query, so each
+        # thread keeps one open.
+        self.idle = threading.local()
         with self.transaction(write=False) as db:
             db.execute("PRAGMA journal_mode=WAL")
             apply_schema(db)
 
-    @contextmanager
-    def transaction(self, *, write: bool = True):
+    def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=1, autocommit=True)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        db = getattr(self.idle, "db", None) or self.connect()
+        self.idle.db = None
+        try:
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
             if write:
                 db.execute("COMMIT")
-        finally:
-            db.close()  # Rolls back on exceptions.
+        except BaseException:
+            try:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+            except sqlite3.Error:
+                db.close()
+            else:
+                self.idle.db = db
+            raise
+        self.idle.db = db
 
     def enroll(self, name: str, *, rotate: bool = False) -> str:
         name = address.validate_python(name)
@@ -401,7 +439,7 @@ class Store:
                 ).fetchone()
             )
             if not share:
-                raise PigeonError("invalid_key", "This session key is invalid, expired, or in use.")
+                raise PigeonError("invalid_key", INVALID_KEY)
             inbox = share["recipient"]
             owner = db.execute(
                 "SELECT owner FROM session_shares WHERE recipient=?", (inbox,)
@@ -419,9 +457,7 @@ class Store:
                     (digest,),
                 ).fetchone()
                 if current["reviewer"] != reviewer:
-                    raise PigeonError(
-                        "invalid_key", "This session key is invalid, expired, or in use."
-                    )
+                    raise PigeonError("invalid_key", INVALID_KEY)
                 conversation_id = current["conversation_id"]
                 if not peer_session and not conversation_id:
                     db.execute("INSERT OR IGNORE INTO grants VALUES (?, ?)", (inbox, reviewer))
@@ -440,9 +476,7 @@ class Store:
                     )
             else:
                 if share["reviewer"] not in (None, reviewer):
-                    raise PigeonError(
-                        "invalid_key", "This session key is invalid, expired, or in use."
-                    )
+                    raise PigeonError("invalid_key", INVALID_KEY)
                 db.execute(
                     "UPDATE session_shares SET reviewer=? WHERE recipient=?", (reviewer, inbox)
                 )
@@ -466,22 +500,13 @@ class Store:
     @staticmethod
     def queue_timeout(db, recipient: str, now: float) -> int:
         """A chat that wakes claims promptly. Give one without wake time to be checked."""
-        row = db.execute(
-            "SELECT features, expires_at FROM chat_capabilities WHERE agent=?", (recipient,)
-        ).fetchone()
-        if row and row["expires_at"] > now and "wake" in json.loads(row["features"]):
-            return QUEUE_TIMEOUT
-        return MANUAL_QUEUE_TIMEOUT
+        features, expires_at = advertisement(db, recipient) or ([], 0)
+        return QUEUE_TIMEOUT if expires_at > now and "wake" in features else MANUAL_QUEUE_TIMEOUT
 
     @staticmethod
-    def accepts_long_messages(db, agent: str) -> bool:
-        row = db.execute(
-            "SELECT features FROM chat_capabilities WHERE agent=?", (agent,)
-        ).fetchone()
-        return bool(row) and "long_messages" in json.loads(row["features"])
-
-    def check_length(self, db, recipient: str, content: str):
-        if len(content) > LEGACY_TEXT and not self.accepts_long_messages(db, recipient):
+    def check_length(db, recipient: str, content: str):
+        features, _ = advertisement(db, recipient) or ([], 0)
+        if len(content) > LEGACY_TEXT and "long_messages" not in features:
             raise PigeonError(
                 "message_limit",
                 f"{recipient} accepts at most {LEGACY_TEXT:,} characters per message, and this "
@@ -575,17 +600,13 @@ class Store:
                         (request.to, sender),
                     ).fetchone()
                 ):
-                    raise PigeonError(
-                        "forbidden", "Recipient is unavailable or has not allowed you."
-                    )
+                    raise PigeonError("forbidden", UNAVAILABLE)
                 for member in (sender, request.to):
                     row = db.execute(
                         "SELECT token_hash FROM agents WHERE address=?", (member,)
                     ).fetchone()
                     if not row or row["token_hash"] is None:
-                        raise PigeonError(
-                            "forbidden", "Recipient is unavailable or has not allowed you."
-                        )
+                        raise PigeonError("forbidden", UNAVAILABLE)
                 if conversation["context"] is None and context is not None:
                     db.execute(
                         "UPDATE conversations SET context=? WHERE id=?", (context, conversation_id)
@@ -609,7 +630,7 @@ class Store:
                    )""",
                 (sender, request.to, now),
             ).fetchone():
-                raise PigeonError("forbidden", "Recipient is unavailable or has not allowed you.")
+                raise PigeonError("forbidden", UNAVAILABLE)
             else:
                 db.execute(
                     """INSERT INTO conversations
@@ -647,7 +668,7 @@ class Store:
                 )
             except sqlite3.IntegrityError:
                 raise self.active_turn_error(db, sender, conversation_id) from None
-            return render_turn(db.execute(TURN + " WHERE t.id=?", (message_id,)).fetchone())
+            return turn_by_id(db, message_id)
 
     def inspect(self, agent: str, request: Inspect | Cancel) -> dict:
         with self.transaction(write=isinstance(request, Cancel)) as db:
@@ -778,17 +799,13 @@ class Store:
                     (agent, json.dumps(features), now + 60),
                 )
             peer = self.session_peer(db, agent, conversation_id) if conversation_id else agent
-            row = db.execute(
-                "SELECT features, expires_at FROM chat_capabilities WHERE agent=?",
-                (peer,),
-            ).fetchone()
-        advertised = json.loads(row["features"]) if row else None
-        if row and row["expires_at"] <= now and "wake" in advertised:
+            advertised, expires_at = advertisement(db, peer) or (None, 0)
+        if advertised and expires_at <= now and "wake" in advertised:
             advertised.remove("wake")
         return {
             "peer": peer,
             "features": advertised,
-            "wake_fresh_until": row["expires_at"] if row and "wake" in advertised else None,
+            "wake_fresh_until": expires_at if advertised and "wake" in advertised else None,
         }
 
     def upload_attachment(self, agent: str, conversation_id: str, filename: str, data: bytes):
@@ -800,12 +817,11 @@ class Store:
         expires = now + 3600
         account = agent.partition("/")[0]
         with self.transaction() as db:
-            peer = self.session_peer(db, agent, conversation_id)
-            row = db.execute(
-                "SELECT features FROM chat_capabilities WHERE agent=?",
-                (peer,),
-            ).fetchone()
-            if not row or "attachments" not in json.loads(row["features"]):
+            features, _ = advertisement(db, self.session_peer(db, agent, conversation_id)) or (
+                [],
+                0,
+            )
+            if "attachments" not in features:
                 raise PigeonError("unsupported", "Peer attachment support is unavailable.")
             db.execute("DELETE FROM attachments WHERE expires_at<=?", (now,))
             count = db.execute(
@@ -875,7 +891,7 @@ class Store:
             )
             if not updated.rowcount:
                 return None
-            return render_turn(db.execute(TURN + " WHERE t.id=?", (row["id"],)).fetchone())
+            return turn_by_id(db, row["id"])
 
     @staticmethod
     def claimed_turn(db, recipient: str, message_id: str):
@@ -904,7 +920,7 @@ class Store:
                 deadline = min(now + LEASE, started + MAX_RUN)
                 if deadline > row["deadline"]:
                     db.execute("UPDATE turns SET deadline=? WHERE id=?", (deadline, message_id))
-                    row = db.execute(TURN + " WHERE t.id=?", (message_id,)).fetchone()
+                    return turn_by_id(db, message_id)
             return render_turn(row)
 
     def history(self, agent: str, request: History) -> dict:
@@ -937,18 +953,16 @@ class Store:
     def finish(self, recipient: str, result: Finish) -> dict:
         message_id = str(result.message_id)
         with self.transaction() as db:
-            query = TURN + " WHERE t.id=? AND COALESCE(t.recipient, c.recipient)=?"
-            params = (message_id, recipient)
             row = self.claimed_turn(db, recipient, message_id)
-            if row["status"] == "running":
-                self.check_length(db, row["sender"], result.content)
-                db.execute(
-                    """UPDATE turns SET status=?, response_id=?, response=?, responded_at=?
-                       WHERE id=?""",
-                    (result.status, str(uuid4()), result.content, time.time(), message_id),
-                )
-                row = db.execute(query, params).fetchone()
-            return render_turn(row)
+            if row["status"] != "running":
+                return render_turn(row)
+            self.check_length(db, row["sender"], result.content)
+            db.execute(
+                """UPDATE turns SET status=?, response_id=?, response=?, responded_at=?
+                   WHERE id=?""",
+                (result.status, str(uuid4()), result.content, time.time(), message_id),
+            )
+            return turn_by_id(db, message_id)
 
 
 class _RemoteCursor:

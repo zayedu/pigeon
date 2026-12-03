@@ -2,21 +2,17 @@ import hashlib
 import os
 import re
 import secrets
-import tempfile
 from collections.abc import Callable
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from .files import config_lock, write_atomic
+from .files import default_config as default_config
+from .files import local_lock as local_lock
 from .models import Address, PigeonError, Share, address
-
-
-def default_config() -> Path:
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "pigeon" / "config.json"
 
 
 class Exposure(BaseModel):
@@ -55,15 +51,7 @@ def load(path: Path) -> Config:
 
 def save(path: Path, config: Config):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            handle.write(config.model_dump_json(indent=2) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write_atomic(path, config.model_dump_json(indent=2) + "\n")
 
 
 def validate_token(token: str):
@@ -111,53 +99,8 @@ def chat_share(
         if existing_only:
             raise PigeonError("not_found", "No local Pigeon inbox for that chat.")
         share = Share(session_id=uuid4(), session_token=secrets.token_urlsafe(32))
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-            temporary = Path(handle.name)
-            try:
-                handle.write(share.model_dump_json().encode())
-                handle.flush()
-                os.fsync(handle.fileno())
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        write_atomic(path, share.model_dump_json())
         return share
-
-
-def write_atomic(path: Path, text: str):
-    mode = path.stat().st_mode & 0o777 if path.exists() else None
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            handle.write(text)
-            handle.flush()
-            if mode is not None:
-                # Keep the permissions of a file another tool or the user created.
-                temporary.chmod(mode)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
-@contextmanager
-def config_lock(path: Path):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with local_lock(path.with_name(path.name + ".lock")):
-        yield
-
-
-@contextmanager
-def local_lock(path: Path, *, check_only: bool = False):
-    import fcntl
-
-    with path.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if check_only:
-                yield True
-                return
-            raise PigeonError("locked", f"Another Pigeon process is using {path.name}.") from None
-        yield False
 
 
 def local_allowlist(path: Path, initial: Config) -> Callable[[], frozenset[str]]:

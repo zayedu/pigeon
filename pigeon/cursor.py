@@ -11,12 +11,13 @@ import hmac
 import json
 import os
 import re
+import sys
 import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from .config import config_lock, default_config, write_atomic
-from .models import PigeonError
+from .errors import PigeonError
+from .files import config_lock, default_config, write_atomic
 
 FIELD = "chat_binding"
 TOOL_PREFIX = "MCP:pigeon_"
@@ -152,6 +153,17 @@ def hook(event: dict) -> dict:
     return {"permission": "allow", "updated_input": arguments}
 
 
+def run_hook() -> int:
+    """Answer the preToolUse event on stdin. Load nothing beyond the standard library."""
+    try:
+        result = hook(json.load(sys.stdin))
+    except (PigeonError, ValueError) as exc:
+        reason = f"Pigeon's Cursor hook failed: {exc}"
+        result = {"permission": "deny", "agent_message": reason, "user_message": reason}
+    print(json.dumps(result))
+    return 0
+
+
 def hook_entry(command: str) -> dict:
     return {
         "command": command,
@@ -175,16 +187,16 @@ def register_hook(path: Path, command: str, stop_command: str | None = None):
         except ValueError:
             raise PigeonError("invalid_config", f"Fix the JSON in {path}, then retry.") from None
         hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
-        wanted = {"preToolUse": (hook_entry(command), is_pigeon_hook)}
+        wanted = {"preToolUse": (hook_entry(command), "cursor-hook")}
         if stop_command is not None:
-            wanted["stop"] = (stop_entry(stop_command), is_pigeon_stop_hook)
+            wanted["stop"] = (stop_entry(stop_command), "cursor-stop-hook")
         updated = {}
-        for event, (entry, ours) in wanted.items():
+        for event, (entry, subcommand) in wanted.items():
             entries = hooks.get(event, []) if isinstance(hooks, dict) else None
             if not isinstance(entries, list):
                 raise PigeonError("invalid_config", f"Fix the hook configuration in {path}.")
             # Replace an earlier Pigeon entry, such as one from a previous install path.
-            kept = [item for item in entries if not ours(item)]
+            kept = [item for item in entries if not runs(item, subcommand)]
             if kept + [entry] != entries:
                 updated[event] = kept + [entry]
         if not updated:
@@ -197,28 +209,24 @@ def register_hook(path: Path, command: str, stop_command: str | None = None):
         write_atomic(path, json.dumps(settings, indent=2) + "\n")
 
 
-def is_pigeon_stop_hook(item) -> bool:
-    return isinstance(item, dict) and str(item.get("command", "")).endswith(" cursor-stop-hook")
+def runs(item, subcommand: str) -> bool:
+    """Whether a hooks.json entry runs this Pigeon subcommand."""
+    return isinstance(item, dict) and str(item.get("command", "")).endswith(" " + subcommand)
 
 
-def stop_hook_installed(path: Path) -> bool:
+def installed(path: Path, event: str, subcommand: str) -> bool:
     try:
-        entries = json.loads(path.read_text())["hooks"]["stop"]
-        return any(is_pigeon_stop_hook(item) for item in entries)
+        return any(runs(item, subcommand) for item in json.loads(path.read_text())["hooks"][event])
     except (OSError, ValueError, KeyError, TypeError):
         return False
-
-
-def is_pigeon_hook(item) -> bool:
-    return isinstance(item, dict) and str(item.get("command", "")).endswith(" cursor-hook")
 
 
 def hook_installed(path: Path) -> bool:
-    try:
-        entries = json.loads(path.read_text())["hooks"]["preToolUse"]
-        return any(is_pigeon_hook(item) for item in entries)
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+    return installed(path, "preToolUse", "cursor-hook")
+
+
+def stop_hook_installed(path: Path) -> bool:
+    return installed(path, "stop", "cursor-stop-hook")
 
 
 async def stop_wake(event: dict, profile: Path, *, watch_for: float = STOP_WATCH) -> dict:

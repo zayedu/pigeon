@@ -350,3 +350,33 @@ def test_concurrent_first_hooks_share_one_complete_key(tmp_path):
     assert len({result["updated_input"]["chat_binding"] for result in results}) == 1
     assert len((tmp_path / "pigeon" / "cursor-hook.key").read_bytes()) == 32
     assert not list((tmp_path / "pigeon").glob(".cursor-hook-*"))
+
+
+@pytest.mark.parametrize("module", ["pigeon.cli", "pigeon"])
+def test_cursor_hook_answers_without_loading_the_cli(tmp_path, module):
+    # Report which heavy packages the process loaded once the hook exits.
+    script = (
+        "import atexit, runpy, sys\n"
+        "atexit.register(lambda: print(sorted(m for m in ('pydantic', 'typer', 'fastapi')"
+        " if m in sys.modules), file=sys.stderr))\n"
+        "sys.argv = ['pigeon', 'cursor-hook']\n"
+        f"runpy.run_module({module!r}, run_name='__main__')\n"
+    )
+    environment = os.environ | {"XDG_CONFIG_HOME": str(tmp_path)}
+    event = {
+        "hook_event_name": "preToolUse",
+        "tool_name": "MCP:pigeon_ask",
+        "conversation_id": "chat-a",
+        "tool_input": {"message": "hi"},
+    }
+    for stdin, permission in ((json.dumps(event), "allow"), ("{not json", "deny")):
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=True,
+        )
+        assert json.loads(result.stdout)["permission"] == permission
+        assert result.stderr.strip() == "[]"

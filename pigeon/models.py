@@ -12,6 +12,8 @@ from pydantic import (
     field_validator,
 )
 
+from .errors import PigeonError as PigeonError
+
 MAX_FRAME = 64 * 1024
 # Older clients validate messages against 4,000 characters, so the relay only
 # delivers longer text to chats that advertise "long_messages".
@@ -267,10 +269,3 @@ class Turn(Frame):
     context: Context | None
     detail: str | None
     follow_up: bool
-
-
-class PigeonError(Exception):
-    def __init__(self, code: str, message: str, data: dict | None = None):
-        super().__init__(message)
-        self.code = code
-        self.data = data
