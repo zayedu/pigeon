@@ -66,10 +66,56 @@ def relay_process(store, port=None):
             proc.wait()
 
 
+stopping = []
+
+
+@pytest.fixture(scope="session", autouse=True)
+def join_relays():
+    yield
+    for thread in stopping:
+        thread.join(timeout=5)
+
+
+@contextmanager
+def relay_thread(store):
+    """Serve a relay on a thread in this process, which starts faster than a subprocess."""
+    import threading
+
+    import uvicorn
+
+    from pigeon.server import create_app
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_app(store.path),
+            host="127.0.0.1",
+            port=port,
+            ws="websockets-sansio",
+            log_level="warning",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    until = monotonic() + 5
+    while not server.started:
+        if not thread.is_alive() or monotonic() >= until:
+            pytest.fail("In-process relay did not start.")
+        sleep(0.005)
+    try:
+        yield f"ws://127.0.0.1:{port}"
+    finally:
+        # Uvicorn takes about 0.2 s to stop. Let it finish while the next test runs.
+        server.should_exit = True
+        stopping.append(thread)
+
+
 @pytest.fixture
 def relay(identities):
     store, alice, bob = identities
-    with relay_process(store) as url:
+    with relay_thread(store) as url:
         yield Relay(store, url, alice, bob)
 
 
@@ -108,34 +154,6 @@ class StorageFaults:
 @pytest.fixture
 def faulty_relay(identities, monkeypatch):
     """A relay served in this process, so tests can inject storage faults into it."""
-    import threading
-
-    import uvicorn
-
-    from pigeon.server import create_app
-
     store, alice, bob = identities
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    server = uvicorn.Server(
-        uvicorn.Config(
-            create_app(store.path),
-            host="127.0.0.1",
-            port=port,
-            ws="websockets-sansio",
-            log_level="warning",
-        )
-    )
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    until = monotonic() + 5
-    while not server.started:
-        if not thread.is_alive() or monotonic() >= until:
-            pytest.fail("In-process relay did not start.")
-        sleep(0.02)
-    try:
-        yield Relay(store, f"ws://127.0.0.1:{port}", alice, bob), StorageFaults(monkeypatch)
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5)
+    with relay_thread(store) as url:
+        yield Relay(store, url, alice, bob), StorageFaults(monkeypatch)
