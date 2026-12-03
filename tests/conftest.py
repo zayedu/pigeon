@@ -9,6 +9,7 @@ from urllib.request import urlopen
 
 import pytest
 
+from pigeon import cursor
 from pigeon.db import Store
 
 ALICE = "@alice/codex"
@@ -139,3 +140,25 @@ def faulty_relay(identities, monkeypatch):
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def cursor_home(tmp_path, monkeypatch):
+    """A Cursor install, hook key, and Pigeon profile under a disposable home directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    hooks = tmp_path / ".cursor" / "hooks.json"
+    hooks.parent.mkdir()
+    cursor.load_key(create=True)
+    return tmp_path, hooks
+
+
+def bound(chat, tool, arguments=None):
+    """Run a tool call through Pigeon's Cursor hook and return the signed arguments."""
+    event = {
+        "hook_event_name": "preToolUse",
+        "tool_name": f"MCP:{tool}",
+        "conversation_id": chat,
+        "tool_input": arguments or {},
+    }
+    return cursor.hook(event)["updated_input"]
