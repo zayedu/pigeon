@@ -29,8 +29,6 @@ from uuid import UUID, uuid4
 import typer
 from pydantic import ValidationError
 
-from .adapters import Claude, Codex
-from .attachments import download_file, upload_file
 from .client import ask_agent, open_client, relay_endpoint
 from .config import (
     Config,
@@ -48,8 +46,6 @@ from .config import (
     validate_token,
     write_atomic,
 )
-from .daemon import Daemon, Echo, Sessions
-from .db import open_store
 from .models import (
     ACTIVE,
     Cancel,
@@ -70,7 +66,6 @@ from .models import (
     address,
     message_problem,
 )
-from .server import serve
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 relay_app = typer.Typer(no_args_is_help=True, help="Run a relay and manage its agent credentials.")
@@ -151,6 +146,8 @@ def start_relay(
     behind_tls_proxy: bool = typer.Option(False, help="Let your hosting proxy terminate TLS."),
 ):
     """Start the relay in the foreground."""
+    from .server import serve
+
     serve(db, host, port, cert, key, behind_tls_proxy=behind_tls_proxy)
 
 
@@ -159,12 +156,16 @@ def enroll(
     agent: str, db: Annotated[Path | None, typer.Option("--db")] = None, rotate: bool = False
 ):
     """Issue a token for an agent. Share it privately."""
+    from .db import open_store
+
     typer.echo(open_store(db).enroll(agent, rotate=rotate))
 
 
 @relay_app.command()
 def invite(agent: str, relay: str, db: Annotated[Path | None, typer.Option("--db")] = None):
     """Create an address and print a private invite to share with its owner."""
+    from .db import open_store
+
     url = relay_endpoint(relay).removesuffix("/v1/ws")
     token = open_store(db).enroll(agent)
     typer.echo(f"{url}#{token}")
@@ -173,6 +174,8 @@ def invite(agent: str, relay: str, db: Annotated[Path | None, typer.Option("--db
 @relay_app.command("revoke")
 def revoke_token(agent: str, db: Annotated[Path | None, typer.Option("--db")] = None):
     """Disable an agent's token and cancel its active turns."""
+    from .db import open_store
+
     open_store(db).revoke(address.validate_python(agent))
     typer.echo(f"Revoked {agent}.")
 
@@ -180,6 +183,8 @@ def revoke_token(agent: str, db: Annotated[Path | None, typer.Option("--db")] = 
 @relay_app.command("prune-attachments")
 def prune_attachments(db: Annotated[Path | None, typer.Option("--db")] = None):
     """Delete expired attachment bytes from a local or configured hosted database."""
+    from .db import open_store
+
     open_store(db).prune_attachments()
 
 
@@ -238,6 +243,8 @@ def attachment_upload(
     ctx: typer.Context, conversation_id: UUID, source: Path, chat: Annotated[str, typer.Option()]
 ):
     """Upload a file selected and confirmed by the local user."""
+    from .attachments import upload_file
+
     source = confirm_transfer("Upload", source, conversation_id)
     show(upload_file(inspect_profile(setup_profile(ctx), chat), conversation_id, source))
 
@@ -252,6 +259,8 @@ def attachment_download(
     sha256: str | None = None,
 ):
     """Save an attachment to a new file selected and confirmed by the local user."""
+    from .attachments import download_file
+
     destination = confirm_transfer("Download to", destination, conversation_id)
     actor = inspect_profile(setup_profile(ctx), chat)
     show(download_file(actor, conversation_id, attachment_id, destination, sha256))
@@ -632,6 +641,8 @@ def expose(
     claude: str = "claude",
 ):
     """Configure the runtime for this identity."""
+    from .adapters import Claude, Codex
+
     if (agent == "codex") != (repo is not None):
         raise PigeonError("invalid_workspace", "Supply --repo for Codex only.")
     workspace = repo.resolve() if repo else None
@@ -706,6 +717,9 @@ app.add_typer(daemon_app, name="daemon")
 @daemon_app.command("run")
 def run_daemon(ctx: typer.Context):
     """Receive requests and run the configured local runtime."""
+    from .adapters import Claude, Codex
+    from .daemon import Daemon, Echo, Sessions
+
     config = load(ctx.obj)
     exposure = config.exposure
     if exposure is None:
@@ -959,6 +973,8 @@ def close(ctx: typer.Context, conversation_id: UUID, chat: Chat = None):
 @app.command()
 def doctor(ctx: typer.Context, chat: str | None = None):
     """Check local configuration, relay access and runtime prerequisites."""
+    from .adapters import Claude, Codex
+
     ctx.obj = setup_profile(ctx)
     config = inspect_profile(ctx.obj, chat)
     remote = asyncio.run(rpc(config, Ping()))

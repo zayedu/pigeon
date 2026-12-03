@@ -135,3 +135,11 @@ def test_chat_scoped_cli_runs_a_whole_session(relay, tmp_path):
     assert denied.returncode == 1 and "not found" in denied.stderr
     closed = output(profile, "close", conversation_id, "--chat", chat)
     assert closed == {"conversation_id": conversation_id, "closed": True}
+
+
+def test_chat_commands_do_not_load_the_relay_server():
+    script = "import sys, pigeon.cli; print(sorted({'fastapi', 'uvicorn'} & {*sys.modules}))"
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "[]"
