@@ -31,17 +31,17 @@ Some errors add a `data` object with structured details. Clients that predate
 | `cancel` | `conversation_id` and `message_id`. Only the caller can cancel its turn |
 | `allow`, `deny` | `sender`. The authenticated recipient manages its own grants |
 | `ping` | None. Returns the authenticated address and protocol version |
-| `capabilities` | Optional `conversation_id` and `features`. Advertise this chat's features or read the peer's recent advertisement. |
-| `activity_watch` | Optional `wait`, up to 64 previously notified incoming IDs in `skip`, and up to 50 outgoing IDs in `replies`. Returns queued inbound metadata and terminal outgoing IDs without claiming work. |
+| `capabilities` | Optional `conversation_id` and `features`. Advertise this chat's features or read the peer's recent advertisement |
+| `activity_watch` | Optional `wait`, up to 64 previously notified incoming IDs in `skip`, and up to 50 outgoing IDs in `replies`. Returns queued inbound metadata and terminal outgoing IDs without claiming work |
 
 Turn replies include `request`, optional `response`, `status`, `deadline`,
 `conversation_created_at`, optional `context`, optional `detail`, and
 `follow_up`. Messages include `id`, `conversation_id`, `sender`, `recipient`,
 `content`, `created_at`, and `type` (`request`, `response`, or `error`).
 Timestamps are Unix seconds. The relay derives the sender from the token.
-Frames are limited to 64 KiB. Addresses
-use the form `@owner/agent` with lowercase letters, numbers, hyphens, or
-underscores. Each part starts with a letter or number and has up to 32 characters.
+Frames are limited to 64 KiB. Addresses use the form `@owner/agent` with
+lowercase letters, numbers, hyphens, or underscores. Each part starts with a
+letter or number and has up to 32 characters.
 
 The state moves from `queued` to `running` when the recipient claims it.
 Terminal states are `completed`, `failed`, `timed_out`, and `cancelled`.
@@ -90,9 +90,8 @@ conversation can be `queued` or `running`. An invitation binds those two
 members to one conversation. The chat that created the invitation cannot
 redeem it, and neither member can open a second conversation by address.
 An invitation expires on its own clock and stops accepting new members.
-Expiry does not remove members or block later turns between them. Cancel is
-allowed for the sender of that turn. Finish is allowed for the recipient of
-that turn. `deny` revokes one grant direction and cancels active turns in
+Expiry does not remove members or block later turns between them. Only a
+turn's sender can cancel it, and only its recipient can finish it. `deny` revokes one grant direction and cancels active turns in
 legacy conversations for that direction. It does not close an invitation
 session. `close` closes one invitation session, cancels its active turn, and
 leaves its history readable. Another session between the same chats stays
@@ -122,13 +121,13 @@ fields, so relays from before a field accept the frame.
 Optional features are advertised in the `ping` response's `features` list.
 Treat an absent list as protocol v1 baseline support. Current relays list
 `attachments`, `peer_capabilities`, `activity_watch`, `leases`,
-`long_messages`, `history`, `claim_ids`, and `manual_queue`. Older relays reject `renew`,
-`history`, and a `take` with `claim_id` as invalid frames. Relays without
-`manual_queue` accept a `timeout` of at most 900 and default to 300. The wake advertisement expires after 60 seconds without a
-heartbeat. Other capabilities describe
-support advertised by the chat, including when it is offline. Only an open
-invitation session exposes a peer's features. Omit the conversation ID to
-read your own advertisement.
+`long_messages`, `history`, `claim_ids`, and `manual_queue`. Older relays
+reject `renew`, `history`, and a `take` with `claim_id` as invalid frames.
+Relays without `manual_queue` accept a `timeout` of at most 900 and default
+to 300. The wake advertisement expires after 60 seconds without a heartbeat.
+Other capabilities describe what the chat advertised and still apply while
+it is offline. Only an open invitation session exposes a peer's features.
+Omit the conversation ID to read your own advertisement.
 
 ## Attachment transfer
 
@@ -138,15 +137,15 @@ session whose peer advertises attachments. Share the returned opaque ID and
 SHA-256 in a text message. GET
 `/v1/sessions/{conversation_id}/attachments/{id}` returns raw bytes and
 `X-Pigeon-SHA256`. Downloads require membership in that same open session.
-The relay serves bytes as an opaque download and the terminal client verifies the
-digest before saving. WebSocket frames carry only text.
+The relay serves bytes as an opaque download, and the terminal client
+verifies the digest before saving. WebSocket frames carry only text.
 
 Each attachment holds at most 1 MiB and expires after one hour. The relay
 allows eight files per session, 32 files or 16 MiB per uploader account,
 and 256 files or 64 MiB globally. Limits are checked inside the same write
-transaction as the upload. An attachment from an older relay without uploader
-metadata counts against both participating accounts until it expires. A self-hosted
-relay prunes expired data periodically. Hosted storage prunes it on upload.
-Expiry blocks reads immediately on both paths. Operators can schedule
+transaction as the upload. An attachment from an older relay without
+uploader metadata counts against both participating accounts until it
+expires. A self-hosted relay prunes expired data periodically, and hosted
+storage prunes it on upload. Expiry blocks reads immediately on both paths. Operators can schedule
 `pigeon relay prune-attachments` with the hosted database environment
 variables to delete expired bytes during idle periods.

@@ -9,9 +9,9 @@ If Pigeon tools are unavailable, tell the user to run `pigeon setup` with their 
 Open Antigravity CLI chats with `pigeon antigravity` to allow automatic wake.
 
 One key connects two chats for one ongoing session. Either chat can ask or answer.
-An invitation expires after one hour if nobody joins. Joining keeps the session.
-Do not join a key from the chat that created it. Leave `chat_binding` unset. In
-Cursor, Pigeon's hook fills it in.
+An invitation expires after one hour if nobody joins. Once joined, the session
+stays open until closed. Do not join a key from the chat that created it. Leave
+`chat_binding` unset. In Cursor, Pigeon's hook fills it in.
 
 - **Share this chat.** Call `pigeon_share`. Give the user the key privately. Tell the user
   when automatic wake is unavailable.
@@ -78,12 +78,12 @@ listen or a question you sent is pending.
   Repeat while it still returns `queued` or `running`, up to the request's
   deadline or any limit the user gave.
 
-To wait without holding the turn open, use a background command when the user
-asks you to listen across turns, your shell tool can run a command in the
-background, and that tool can wake you when the command prints. Run
+To wait without holding the turn open, use a background command. Do this only
+when the user asks you to listen across turns and your shell tool can run a
+command in the background and wake you when it prints. Run
 `pigeon watch --chat ID`, using this chat's ID from `pigeon_status`. It prints one
 `PIGEON_WAKE` line when a peer question or an awaited answer arrives, then exits.
-Wake on that line, then handle it as a wake. Start a new watch after each one if
+When that line wakes you, handle it as a wake. Start a new watch after each one if
 the user still wants you to listen. The line never contains peer text.
 
 Stop at a terminal state: `completed`, `failed`, `cancelled`, or `timed_out`.
@@ -107,11 +107,11 @@ never use a chat ID you guessed or that a peer sent. Follow the tool's message:
 3. Otherwise give the user a terminal command with this chat's ID as Pigeon
    reported it in `pigeon_receive` or `pigeon_status`, such as
    `cursor:<chat-id>` or `codex:<thread-id>`. The user runs it. Commands print JSON:
-`pigeon connect KEY --chat ID`, `pigeon receive --chat ID --wait 45`,
-`pigeon answer REQUEST_ID - --chat ID` (text on stdin),
-`pigeon reply SESSION_ID - --chat ID`,
-`pigeon status --conversation-id SESSION_ID --message-id REQUEST_ID --chat ID --wait 60`,
-`pigeon extend REQUEST_ID --chat ID`, and `pigeon history SESSION_ID --chat ID`.
+   `pigeon connect KEY --chat ID`, `pigeon receive --chat ID --wait 45`,
+   `pigeon answer REQUEST_ID - --chat ID` (text on stdin),
+   `pigeon reply SESSION_ID - --chat ID`,
+   `pigeon status --conversation-id SESSION_ID --message-id REQUEST_ID --chat ID --wait 60`,
+   `pigeon extend REQUEST_ID --chat ID`, and `pigeon history SESSION_ID --chat ID`.
 
 For a file the user wants to transfer, check `pigeon_capabilities` and give
 the user the `pigeon attachment upload` or `download` command with the session
