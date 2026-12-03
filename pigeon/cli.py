@@ -1,3 +1,11 @@
+import sys
+
+if __name__ == "__main__" and sys.argv[1:] == ["cursor-hook"]:
+    # Cursor runs this before every Pigeon tool call, so skip loading the CLI.
+    from pigeon.cursor import run_hook
+
+    sys.exit(run_hook())
+
 import asyncio
 import hashlib
 import json
@@ -7,7 +15,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from contextlib import suppress
@@ -424,14 +431,9 @@ def refresh_skills():
 @app.command("cursor-hook", hidden=True)
 def cursor_hook():
     """Answer a Cursor preToolUse hook event on stdin."""
-    from . import cursor
+    from .cursor import run_hook
 
-    try:
-        result = cursor.hook(json.load(sys.stdin))
-    except (PigeonError, ValueError) as exc:
-        reason = f"Pigeon's Cursor hook failed: {exc}"
-        result = {"permission": "deny", "agent_message": reason, "user_message": reason}
-    typer.echo(json.dumps(result))
+    run_hook()
 
 
 @app.command("cursor-stop-hook", hidden=True)

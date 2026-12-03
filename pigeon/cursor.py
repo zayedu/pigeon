@@ -11,12 +11,13 @@ import hmac
 import json
 import os
 import re
+import sys
 import tempfile
 from contextlib import suppress
 from pathlib import Path
 
-from .config import config_lock, default_config, write_atomic
-from .models import PigeonError
+from .errors import PigeonError
+from .files import config_lock, default_config, write_atomic
 
 FIELD = "chat_binding"
 TOOL_PREFIX = "MCP:pigeon_"
@@ -150,6 +151,17 @@ def hook(event: dict) -> dict:
     arguments[FIELD] = sign(conversation_id, key)
     # Allow only continues to Cursor's own MCP approval. It does not approve the call.
     return {"permission": "allow", "updated_input": arguments}
+
+
+def run_hook() -> int:
+    """Answer the preToolUse event on stdin. Load nothing beyond the standard library."""
+    try:
+        result = hook(json.load(sys.stdin))
+    except (PigeonError, ValueError) as exc:
+        reason = f"Pigeon's Cursor hook failed: {exc}"
+        result = {"permission": "deny", "agent_message": reason, "user_message": reason}
+    print(json.dumps(result))
+    return 0
 
 
 def hook_entry(command: str) -> dict:
