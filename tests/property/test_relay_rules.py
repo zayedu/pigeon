@@ -206,3 +206,49 @@ def test_attachment_quotas_count_each_account_exactly(uploads, prior):
             sessions[owner] += 1
             assert sessions[owner] <= 8
             assert sum(used) <= 16 * MAX_ATTACHMENT
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(0, 2),
+            st.sampled_from(["share", "share", "resume"]),
+            st.booleans(),
+            st.sampled_from([0, 0, 1_800, 3_601]),
+        ),
+        min_size=1,
+        max_size=16,
+    )
+)
+def test_a_chat_keeps_one_inbox_across_shares_resumes_and_expiry(ops):
+    with clocked_store() as (store, clock):
+        store.enroll(OWNER)
+        store.enroll(JOINER)
+        chats = [(uuid4(), secrets.token_urlsafe(32)) for _ in range(3)]
+        inboxes: dict[int, str] = {}
+        newest_key = None
+        for chat, action, own_token, elapsed in ops:
+            clock.now += elapsed
+            session_id, token = chats[chat]
+            if not own_token:
+                token = secrets.token_urlsafe(32)
+            try:
+                shared = store.share(OWNER, session_id, token, action == "resume")
+            except PigeonError as exc:
+                if chat not in inboxes:
+                    assert action == "resume" and exc.code == "not_found"
+                else:
+                    # Another installation cannot take over this chat's inbox.
+                    assert not own_token and exc.code == "forbidden"
+                continue
+            assert own_token or chat not in inboxes
+            if chat not in inboxes:
+                chats[chat] = (session_id, token)
+            assert inboxes.setdefault(chat, shared["address"]) == shared["address"]
+            if action == "share":
+                newest_key = shared["key"], shared["expires_at"]
+        assert len(set(inboxes.values())) == len(inboxes)
+        if newest_key is not None and clock.now < newest_key[1]:
+            # The newest key works even after earlier keys for the chat were retired.
+            joined = store.redeem(JOINER, newest_key[0], peer_session=True)
+            assert joined["address"] in inboxes.values()
