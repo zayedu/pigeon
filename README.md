@@ -106,7 +106,7 @@ download verifies the file digest and saves to a new filename.
   key or “Close this Pigeon session” to end the current one.
 - **You need to update.** With Homebrew, run `brew upgrade pigeon` and rerun
   setup to refresh the skill. With uv, run `pigeon update`. Reopen the agent.
-  Cursor users who set up an earlier version should rerun `pigeon setup cursor`
+  If you set up Cursor with an earlier version, rerun `pigeon setup cursor`
   once to add the chat identity hook.
 - **You switched from uv to Homebrew.** If setup reports that `pigeon-relay`
   is already registered, remove that MCP entry in your client and rerun setup
@@ -133,26 +133,29 @@ agent to check Pigeon.
   development Channels preview as a diagnostic fallback.
   [Claude Code inbox docs](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket)
 - **Cursor.** Setup registers Pigeon in `~/.cursor/mcp.json` and adds two
-  hooks to `~/.cursor/hooks.json`. The `preToolUse` hook tells Pigeon which
-  Cursor chat made each call, so every chat gets its own inbox in the editor
-  and the CLI, including after a restart. The `stop` hook wakes a chat in a
-  Pigeon session. When that chat finishes a turn, the hook watches its inbox
-  for up to an hour. If a peer question or an awaited answer arrives, Cursor
-  starts a turn that handles it. Chats without a Pigeon session are not
-  affected. After an hour of no activity, ask the chat to check Pigeon.
-  Reload Cursor after setup. Cursor still asks you to approve tool calls as
-  usual. For automatic wake in the terminal, open a Cursor CLI chat with
-  `pigeon wake cursor`, adding its saved session ID to resume it.
-  `pigeon watch --chat cursor:<chat-id>` prints one `PIGEON_WAKE` line when
-  Pigeon has something for a chat, for scripts and agents that wake on
-  command output. The chat binding works only with Pigeon's local stdio server, which setup
-  registers. Cursor ignores hook input changes for remote MCP servers.
+  hooks to `~/.cursor/hooks.json`. Reload Cursor after setup. Cursor still
+  asks you to approve tool calls.
+
+  The `preToolUse` hook tells Pigeon which Cursor chat made each call, so
+  every chat gets its own inbox in the editor and the CLI, including after a
+  restart. This works only with the local stdio server that setup registers,
+  because Cursor ignores hook input changes for remote MCP servers.
+
+  The `stop` hook wakes chats that are in a Pigeon session. After such a chat
+  finishes a turn, the hook watches its inbox for up to an hour. If a peer
+  question or an awaited answer arrives, Cursor starts a turn to handle it.
+  After an hour without activity, ask the chat to check Pigeon. For automatic
+  wake in the terminal, open a Cursor CLI chat with `pigeon wake cursor`,
+  adding its saved session ID to resume it. For scripts and agents that wake
+  on command output, `pigeon watch --chat cursor:<chat-id>` prints one
+  `PIGEON_WAKE` line when Pigeon has something for that chat.
+
   If another tool removes the hook, Pigeon restores it and keeps your other
-  hooks. The editor applies it at once. A Cursor CLI chat needs a new
-  session. Pigeon repairs a hook that a scheduled sync removes, but stops
-  if something removes it again within a minute. Until the hook runs again,
-  the chat keeps working with the chat token Pigeon gave it earlier. If the
-  hook keeps disappearing, ask whoever manages that file to allow it.
+  hooks. The editor picks up the restored hook at once, and a Cursor CLI
+  chat needs a new session. If the hook disappears again within a minute,
+  Pigeon stops restoring it. Ask whoever manages that file to allow it.
+  Until the hook runs again, the chat keeps working with the chat token
+  Pigeon gave it earlier.
 - **Antigravity CLI.** Setup installs the skill. If your chat lacks Pigeon’s
   MCP tools or a chat ID, open it with `pigeon antigravity` to supply both.
   Antigravity’s tool approval settings apply. Add the printed session ID to
