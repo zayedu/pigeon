@@ -87,9 +87,17 @@ def test_hook_install_keeps_other_hooks_and_is_idempotent(settings, mode, with_s
                 if key != "hooks":
                     assert written[key] == value
         before = (settings or {}).get("hooks", {})
-        wanted = {"preToolUse": (cursor.hook_entry(COMMAND), cursor.is_pigeon_hook)}
+        wanted = {
+            "preToolUse": (
+                cursor.hook_entry(COMMAND),
+                lambda item: cursor.runs(item, "cursor-hook"),
+            )
+        }
         if stop:
-            wanted["stop"] = (cursor.stop_entry(STOP), cursor.is_pigeon_stop_hook)
+            wanted["stop"] = (
+                cursor.stop_entry(STOP),
+                lambda item: cursor.runs(item, "cursor-stop-hook"),
+            )
         for event, entries in written["hooks"].items():
             if event not in wanted:
                 assert entries == before[event]
