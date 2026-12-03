@@ -70,6 +70,12 @@ During development, run `uv run --locked pytest -q tests/test_mcp.py` for chat
 behavior or substitute `tests/test_relay.py` for relay changes. Run the full
 suite after major milestones and before handing off a code change.
 
+`tests/property/` states the invariants past fixes restored as Hypothesis
+properties, mostly against an in-process store with a controlled clock. When a
+fix restores a general rule, add or extend a property there as well as the
+example test. Set `HYPOTHESIS_PROFILE=ci` to search more examples than the
+default profile.
+
 To start a manual local relay, run the following with a disposable database
 path and point test profiles at `ws://127.0.0.1:8765`.
 
