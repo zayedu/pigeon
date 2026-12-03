@@ -13,15 +13,16 @@ def default_config() -> Path:
     return base / "pigeon" / "config.json"
 
 
-def write_atomic(path: Path, text: str):
+def write_atomic(path: Path, content: str | bytes):
+    """Replace a file in one step. A new file is private. An existing file keeps its mode."""
     mode = path.stat().st_mode & 0o777 if path.exists() else None
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
         try:
-            handle.write(text)
+            handle.write(content.encode() if isinstance(content, str) else content)
             handle.flush()
+            os.fsync(handle.fileno())
             if mode is not None:
-                # Keep the permissions of a file another tool or the user created.
                 temporary.chmod(mode)
             temporary.replace(path)
         finally:

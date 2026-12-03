@@ -77,20 +77,14 @@ def create_app(path: Path | None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app):
-        if shared:
-            yield
-            return
-        task = asyncio.create_task(sweep())
-        cleanup = asyncio.create_task(prune())
+        # Hosted storage expires turns on read and prunes attachments on upload.
+        tasks = [] if shared else [asyncio.create_task(sweep()), asyncio.create_task(prune())]
         try:
             yield
         finally:
-            task.cancel()
-            cleanup.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            with suppress(asyncio.CancelledError):
-                await cleanup
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -126,8 +120,8 @@ def create_app(path: Path | None) -> FastAPI:
         return operation(*args)
 
     async def http_agent(request: Request) -> str:
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not token.isascii() or len(token) != 43:
+        token = bearer(request.headers)
+        if token is None:
             raise HTTPException(401, "Missing relay credential.")
         agent = await storage(store.authenticate, token_hash(token))
         if agent is None:
@@ -253,8 +247,8 @@ def create_app(path: Path | None) -> FastAPI:
 
     @app.websocket("/v1/ws")
     async def connect(socket: WebSocket):
-        scheme, _, credential = socket.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not credential.isascii() or len(credential) != 43:
+        credential = bearer(socket.headers)
+        if credential is None:
             await socket.close(code=1008)
             return
         digest = token_hash(credential)
@@ -314,6 +308,13 @@ def create_app(path: Path | None) -> FastAPI:
                 changes.pop(agent, None)
 
     return app
+
+
+def bearer(headers) -> str | None:
+    scheme, _, token = headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token.isascii() or len(token) != 43:
+        return None
+    return token
 
 
 def serve(

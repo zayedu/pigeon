@@ -8,8 +8,6 @@ import sys
 import time
 from uuid import UUID, uuid4
 
-import pytest
-
 from pigeon import cli, cursor
 from pigeon.client import open_client
 from pigeon.config import Config, save
@@ -17,15 +15,6 @@ from pigeon.models import Finish, Redeem, Share, Submit
 from pigeon.wake import WAKE_PROMPT
 
 MDM_HOOK = {"command": "/usr/local/bin/mdm-audit", "matcher": "Shell"}
-
-
-@pytest.fixture
-def cursor_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    hooks = tmp_path / ".cursor" / "hooks.json"
-    hooks.parent.mkdir()
-    return tmp_path, hooks
 
 
 def stop_event(conversation: str, **fields) -> dict:

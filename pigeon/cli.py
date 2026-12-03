@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 import typer
 from pydantic import ValidationError
 
-from .client import ask_agent, open_client, relay_endpoint
+from .client import ask_agent, http_url, open_client, relay_endpoint
 from .config import (
     Config,
     Exposure,
@@ -215,6 +215,14 @@ def inspect_profile(path: Path, chat: str | None, *, create: bool = False) -> Co
     return Config(relay=config.relay, agent=result["address"], token=result["token"])
 
 
+def actor(ctx: typer.Context, chat: str | None, *, create: bool = False) -> Config:
+    return inspect_profile(setup_profile(ctx), chat, create=create)
+
+
+def call_as(ctx: typer.Context, chat: str | None, frame: Command):
+    show(asyncio.run(rpc(actor(ctx, chat), frame)))
+
+
 def read_message(message: str) -> str:
     if message == "-":
         message = sys.stdin.read().removesuffix("\n")
@@ -246,7 +254,7 @@ def attachment_upload(
     from .attachments import upload_file
 
     source = confirm_transfer("Upload", source, conversation_id)
-    show(upload_file(inspect_profile(setup_profile(ctx), chat), conversation_id, source))
+    show(upload_file(actor(ctx, chat), conversation_id, source))
 
 
 @attachment_app.command("download")
@@ -262,8 +270,7 @@ def attachment_download(
     from .attachments import download_file
 
     destination = confirm_transfer("Download to", destination, conversation_id)
-    actor = inspect_profile(setup_profile(ctx), chat)
-    show(download_file(actor, conversation_id, attachment_id, destination, sha256))
+    show(download_file(actor(ctx, chat), conversation_id, attachment_id, destination, sha256))
 
 
 def show(value):
@@ -333,9 +340,8 @@ def setup(
             payload = Signup(
                 username=(username or typer.prompt("Choose a username")).strip().lower()
             )
-            endpoint = ("https" if url.startswith("wss:") else "http") + url[url.index(":") :]
             request = Request(
-                endpoint + "/v1/signup",
+                http_url(relay) + "/v1/signup",
                 data=payload.model_dump_json().encode(),
                 headers={"Content-Type": "application/json"},
             )
@@ -378,6 +384,18 @@ def cursor_stop_command(profile: Path) -> str:
     return shlex.join([*pigeon_command(), "--config", str(profile), "cursor-stop-hook"])
 
 
+def mcp_args(profile: Path, *options: str) -> list[str]:
+    return ["-m", "pigeon.cli", "--config", str(profile), "mcp", *options]
+
+
+def codex_mcp(name: str, args: list[str]) -> str:
+    return f"mcp_servers.{name}={{command={json.dumps(sys.executable)},args={json.dumps(args)}}}"
+
+
+def claude_mcp(name: str, args: list[str]) -> str:
+    return json.dumps({"mcpServers": {name: {"command": sys.executable, "args": args}}})
+
+
 def skill_path(client: str) -> Path:
     # Codex and Cursor both read ~/.agents/skills.
     skill_root = Path.home() / ".agents"
@@ -403,14 +421,7 @@ def install_skill(client: str, *, existing_only: bool = False):
                 typer.echo(f"Kept your edited Pigeon skill at {path}.")
                 return
         if not path.exists() or current != digest:
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-                temporary = Path(handle.name)
-                try:
-                    handle.write(content)
-                    handle.flush()
-                    temporary.replace(path)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            write_atomic(path, content)
         stamp.write_text(digest + "\n", encoding="utf-8")
 
 
@@ -518,12 +529,10 @@ def wake(
         binary = shutil.which("claude")
         if not binary:
             raise PigeonError("client_missing", "Install and sign in to Claude Code first.")
-        args = ["-m", "pigeon.cli", "--config", str(ctx.obj), "mcp", "--claude-channel"]
-        config = {"mcpServers": {"pigeon-relay": {"command": sys.executable, "args": args}}}
         launch = [
             binary,
             "--mcp-config",
-            json.dumps(config),
+            claude_mcp("pigeon-relay", mcp_args(ctx.obj, "--claude-channel")),
             "--dangerously-load-development-channels",
             "server:pigeon-relay",
         ]
@@ -560,23 +569,16 @@ def wake_codex(profile: Path, thread: UUID):
     with tempfile.TemporaryDirectory(prefix="pigeon-", dir="/tmp") as directory:
         socket = Path(directory) / "codex.sock"
         endpoint = f"unix://{socket}"
-        args = [
-            "-m",
-            "pigeon.cli",
-            "--config",
-            str(profile),
-            "mcp",
+        args = mcp_args(
+            profile,
             "--codex-thread",
             str(thread),
             "--codex-bin",
             str(Path(binary).resolve()),
             "--codex-endpoint",
             endpoint,
-        ]
-        mcp_config = (
-            f"mcp_servers.pigeon-relay={{command={json.dumps(sys.executable)},"
-            f"args={json.dumps(args)}}}"
         )
+        mcp_config = codex_mcp("pigeon-relay", args)
         with subprocess.Popen(
             [binary, "-c", mcp_config, "app-server", "--listen", endpoint],
             stdin=subprocess.DEVNULL,
@@ -615,16 +617,11 @@ def open_session(
     binary = shutil.which(client)
     if not binary:
         raise PigeonError("client_missing", f"Install {client} and put it on your PATH.")
-    args = ["-m", "pigeon.cli", "--config", str(ctx.obj), "mcp", "--session"]
+    args = mcp_args(ctx.obj, "--session")
     if client == "codex":
-        server = (
-            f"mcp_servers.pigeon-session={{command={json.dumps(sys.executable)},"
-            f"args={json.dumps(args)}}}"
-        )
-        launch = [binary, "-c", server, "resume"]
+        launch = [binary, "-c", codex_mcp("pigeon-session", args), "resume"]
     else:
-        server = {"mcpServers": {"pigeon-session": {"command": sys.executable, "args": args}}}
-        launch = [binary, "--mcp-config", json.dumps(server), "--resume"]
+        launch = [binary, "--mcp-config", claude_mcp("pigeon-session", args), "--resume"]
     if session_id is not None:
         launch.append(str(session_id))
     raise typer.Exit(subprocess.call(launch))
@@ -642,27 +639,25 @@ def expose(
 ):
     """Configure the runtime for this identity."""
     from .adapters import Claude, Codex
+    from .daemon import Echo
 
     if (agent == "codex") != (repo is not None):
         raise PigeonError("invalid_workspace", "Supply --repo for Codex only.")
-    workspace = repo.resolve() if repo else None
-    state = state_path(ctx.obj)
-    runtime = None
+    exposure = Exposure(
+        runtime=agent,
+        workspace=repo.resolve() if repo else None,
+        executable={"codex": codex, "claude": claude}.get(agent, "echo"),
+        timeout=timeout,
+        concurrency=concurrency,
+    )
     with config_lock(ctx.obj):
         config = load(ctx.obj)
         if daemon_running(ctx.obj):
             raise PigeonError("daemon_running", "Stop the daemon before changing its runtime.")
-        if workspace:
-            runtime = Codex(workspace, state / "codex", codex)
-        elif agent == "claude":
-            runtime = Claude(state / "claude", claude)
-        config.exposure = Exposure(
-            runtime=agent,
-            workspace=workspace,
-            executable=runtime.binary if runtime else "echo",
-            timeout=timeout,
-            concurrency=concurrency,
-        )
+        runtime = runtime_for(ctx.obj, exposure)
+        if not isinstance(runtime, Echo):
+            exposure.executable = runtime.binary
+        config.exposure = exposure
         save(ctx.obj, config)
     typer.echo(f"Configured {config.agent} to use {agent}.")
     if isinstance(runtime, Codex):
@@ -678,6 +673,18 @@ def expose(
             + shlex.join([runtime.binary, "auth", "login"])
         )
     typer.echo("Run pigeon allow for each peer, then pigeon daemon run.")
+
+
+def runtime_for(profile: Path, exposure: Exposure):
+    from .adapters import Claude, Codex
+    from .daemon import Echo
+
+    state = state_path(profile)
+    if exposure.workspace:
+        return Codex(exposure.workspace, state / "codex", exposure.executable)
+    if exposure.runtime == "claude":
+        return Claude(state / "claude", exposure.executable)
+    return Echo()
 
 
 def set_permission(path: Path, sender: str, allow: bool):
@@ -717,7 +724,7 @@ app.add_typer(daemon_app, name="daemon")
 @daemon_app.command("run")
 def run_daemon(ctx: typer.Context):
     """Receive requests and run the configured local runtime."""
-    from .adapters import Claude, Codex
+    from .adapters import Codex
     from .daemon import Daemon, Echo, Sessions
 
     config = load(ctx.obj)
@@ -726,12 +733,7 @@ def run_daemon(ctx: typer.Context):
         raise PigeonError("not_exposed", "Run pigeon expose to configure a runtime.")
     state = state_path(ctx.obj)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if exposure.workspace:
-        runtime = Codex(exposure.workspace, state / "codex", exposure.executable)
-    elif exposure.runtime == "claude":
-        runtime = Claude(state / "claude", exposure.executable)
-    else:
-        runtime = Echo()
+    runtime = runtime_for(ctx.obj, exposure)
     session_scope = hashlib.sha256(
         f"{exposure.runtime}\0{exposure.workspace}".encode()
     ).hexdigest()[:16]
@@ -744,7 +746,7 @@ def run_daemon(ctx: typer.Context):
         with suppress(asyncio.CancelledError):
             if isinstance(runtime, Codex):
                 await runtime.check_sandbox()
-            if isinstance(runtime, (Claude, Codex)):
+            if not isinstance(runtime, Echo):
                 await runtime.check_login()
             await Daemon(
                 config.relay,
@@ -813,11 +815,11 @@ def reply(
     ctx: typer.Context, conversation_id: UUID, message: Message, wait: Wait = 15, chat: Chat = None
 ):
     """Send the next message in a session after the previous turn ends."""
-    actor = inspect_profile(setup_profile(ctx), chat)
+    inbox = actor(ctx, chat)
     text = read_message(message)
     show(
         asyncio.run(
-            ask_agent(actor.relay, actor.token, text, conversation_id=conversation_id, wait=wait)
+            ask_agent(inbox.relay, inbox.token, text, conversation_id=conversation_id, wait=wait)
         )
     )
 
@@ -841,14 +843,14 @@ def status(
         raise PigeonError("missing_conversation", "Specify a conversation ID with --message-id.")
     if pending and conversation_id:
         raise PigeonError("invalid_option", "Use --pending without a conversation ID.")
-    actor = inspect_profile(setup_profile(ctx), chat)
+    inbox = actor(ctx, chat)
     if conversation_id is None:
-        result = asyncio.run(rpc(actor, ListCalls()))
+        result = asyncio.run(rpc(inbox, ListCalls()))
         show([row for row in result if row["status"] in ACTIVE] if pending else result)
         return
 
     async def inspect():
-        async with open_client(actor.relay, actor.token) as client:
+        async with open_client(inbox.relay, inbox.token) as client:
             return await client.status(conversation_id, message_id, wait=wait, after=after)
 
     show(asyncio.run(inspect()))
@@ -865,29 +867,23 @@ def history(
     ] = None,
 ):
     """Show earlier turns in a session, newest first."""
-    actor = inspect_profile(setup_profile(ctx), chat)
-    show(
-        asyncio.run(
-            rpc(actor, History(conversation_id=conversation_id, limit=limit, before=before))
-        )
-    )
+    call_as(ctx, chat, History(conversation_id=conversation_id, limit=limit, before=before))
 
 
 @app.command()
 def connect(ctx: typer.Context, key: str, chat: RequiredChat):
     """Join a Pigeon session key as one chat."""
     join = Redeem(key=key.strip(), peer_session=True)
-    actor = inspect_profile(setup_profile(ctx), chat, create=True)
-    show(asyncio.run(rpc(actor, join)))
+    show(asyncio.run(rpc(actor(ctx, chat, create=True), join)))
 
 
 @app.command()
 def receive(ctx: typer.Context, chat: RequiredChat, wait: Wait = 0):
     """Claim the next queued request for a chat. Prints null when none arrives."""
-    actor = inspect_profile(setup_profile(ctx), chat)
+    inbox = actor(ctx, chat)
 
     async def take():
-        async with open_client(actor.relay, actor.token) as client:
+        async with open_client(inbox.relay, inbox.token) as client:
             return await client.receive(wait, uuid4())
 
     show(asyncio.run(take()))
@@ -912,10 +908,10 @@ def watch(
     """
     from .wake import listen
 
-    actor = inspect_profile(setup_profile(ctx), chat)
+    inbox = actor(ctx, chat)
 
     async def run() -> bool:
-        async with open_client(actor.relay, actor.token) as client:
+        async with open_client(inbox.relay, inbox.token) as client:
             features = (await client.call(Ping())).get("features", [])
         woke = asyncio.Event()
 
@@ -924,7 +920,7 @@ def watch(
 
         # Without "wake" in the advertisement, the relay keeps the longer queue timeout
         # for chats that only check Pigeon when prompted.
-        listener = asyncio.create_task(listen(actor, notify, features=features))
+        listener = asyncio.create_task(listen(inbox, notify, features=features))
         try:
             async with asyncio.timeout(timeout or None):
                 await woke.wait()
@@ -945,29 +941,26 @@ def watch(
 @app.command()
 def answer(ctx: typer.Context, message_id: UUID, message: Message, chat: RequiredChat):
     """Answer a request this chat claimed."""
-    actor = inspect_profile(setup_profile(ctx), chat)
     text = read_message(message)
-    show(asyncio.run(rpc(actor, Finish(message_id=message_id, status="completed", content=text))))
+    call_as(ctx, chat, Finish(message_id=message_id, status="completed", content=text))
 
 
 @app.command()
 def extend(ctx: typer.Context, message_id: UUID, chat: RequiredChat):
     """Extend the deadline of a request this chat claimed and is still working on."""
-    show(asyncio.run(rpc(inspect_profile(setup_profile(ctx), chat), Renew(message_id=message_id))))
+    call_as(ctx, chat, Renew(message_id=message_id))
 
 
 @app.command()
 def cancel(ctx: typer.Context, conversation_id: UUID, message_id: UUID, chat: Chat = None):
     """Cancel a request you sent."""
-    actor = inspect_profile(setup_profile(ctx), chat)
-    show(asyncio.run(rpc(actor, Cancel(conversation_id=conversation_id, message_id=message_id))))
+    call_as(ctx, chat, Cancel(conversation_id=conversation_id, message_id=message_id))
 
 
 @app.command()
 def close(ctx: typer.Context, conversation_id: UUID, chat: Chat = None):
     """Close one invitation session. Its history stays readable."""
-    actor = inspect_profile(setup_profile(ctx), chat)
-    show(asyncio.run(rpc(actor, Close(conversation_id=conversation_id))))
+    call_as(ctx, chat, Close(conversation_id=conversation_id))
 
 
 @app.command()
@@ -1015,19 +1008,18 @@ def doctor(ctx: typer.Context, chat: str | None = None):
             + ("installed." if ready else "missing. Run pigeon setup cursor and reload Cursor.")
         )
     daemon_status(ctx)
-    exposure = config.exposure
-    if exposure and exposure.workspace:
-        runtime = Codex(exposure.workspace, state_path(ctx.obj) / "codex", exposure.executable)
+    if config.exposure is None:
+        typer.echo("No inbound runtime configured.")
+        return
+    runtime = runtime_for(ctx.obj, config.exposure)
+    if isinstance(runtime, Codex):
         asyncio.run(runtime.check_sandbox())
         typer.echo(f"Codex sandbox checks passed for {runtime.workspace}.")
         asyncio.run(runtime.check_login())
         typer.echo("Dedicated Codex home is signed in.")
-    elif exposure and exposure.runtime == "claude":
-        runtime = Claude(state_path(ctx.obj) / "claude", exposure.executable)
+    elif isinstance(runtime, Claude):
         asyncio.run(runtime.check_login())
         typer.echo("Dedicated Claude profile is signed in.")
-    elif exposure is None:
-        typer.echo("No inbound runtime configured.")
 
 
 @app.command("mcp")

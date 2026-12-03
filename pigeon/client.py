@@ -74,6 +74,12 @@ def relay_endpoint(relay: str) -> str:
     raise PigeonError("invalid_relay", "Use wss://host[:port], or ws:// for a loopback relay.")
 
 
+def http_url(relay: str) -> str:
+    """The relay's HTTP(S) base URL, for signup and attachments."""
+    base = relay_endpoint(relay).removesuffix("/v1/ws")
+    return ("https" if base.startswith("wss:") else "http") + base[base.index(":") :]
+
+
 async def dial(relay: str, token: str) -> ClientConnection:
     """Open a relay socket, retrying failures that happen before any frame is sent."""
     endpoint = relay_endpoint(relay)

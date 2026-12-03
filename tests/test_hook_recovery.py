@@ -6,6 +6,7 @@ import sys
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import bound
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -23,27 +24,6 @@ from pigeon.models import (
 )
 
 MDM_HOOK = {"command": "/usr/local/bin/mdm-audit", "matcher": "Shell"}
-
-
-@pytest.fixture
-def cursor_home(tmp_path, monkeypatch):
-    """A Cursor install and Pigeon profile under a disposable home directory."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    hooks = tmp_path / ".cursor" / "hooks.json"
-    hooks.parent.mkdir()
-    cursor.load_key(create=True)
-    return tmp_path, hooks
-
-
-def bound(chat, tool, arguments=None):
-    event = {
-        "hook_event_name": "preToolUse",
-        "tool_name": f"MCP:{tool}",
-        "conversation_id": chat,
-        "tool_input": arguments or {},
-    }
-    return cursor.hook(event)["updated_input"]
 
 
 def unbound(arguments=None):

@@ -2,7 +2,6 @@ import hashlib
 import os
 import re
 import secrets
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
@@ -52,15 +51,7 @@ def load(path: Path) -> Config:
 
 def save(path: Path, config: Config):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            handle.write(config.model_dump_json(indent=2) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write_atomic(path, config.model_dump_json(indent=2) + "\n")
 
 
 def validate_token(token: str):
@@ -108,15 +99,7 @@ def chat_share(
         if existing_only:
             raise PigeonError("not_found", "No local Pigeon inbox for that chat.")
         share = Share(session_id=uuid4(), session_token=secrets.token_urlsafe(32))
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-            temporary = Path(handle.name)
-            try:
-                handle.write(share.model_dump_json().encode())
-                handle.flush()
-                os.fsync(handle.fileno())
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        write_atomic(path, share.model_dump_json())
         return share
 
 

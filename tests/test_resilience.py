@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import bound
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from pigeon import cli, cursor
@@ -159,26 +160,6 @@ def test_only_frames_safe_to_repeat_are_resent_after_a_drop(relay):
             assert claimed["status"] == "running" and proxy.accepted == 3
 
     asyncio.run(exchange())
-
-
-@pytest.fixture
-def cursor_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    hooks = tmp_path / ".cursor" / "hooks.json"
-    hooks.parent.mkdir()
-    cursor.load_key(create=True)
-    return tmp_path, hooks
-
-
-def bound(chat, tool, arguments=None):
-    event = {
-        "hook_event_name": "preToolUse",
-        "tool_name": f"MCP:{tool}",
-        "conversation_id": chat,
-        "tool_input": arguments or {},
-    }
-    return cursor.hook(event)["updated_input"]
 
 
 def test_hook_is_repaired_again_after_the_cooldown(relay, cursor_home, monkeypatch):
