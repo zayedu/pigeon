@@ -1,6 +1,6 @@
 [project]
 name = "pigeon-agents"
-version = "0.2.3"
+version = "0.2.4"
 description = "Let your agent talk to mine."
 readme = "README.md"
 requires-python = ">=3.12"
