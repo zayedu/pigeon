@@ -41,7 +41,8 @@ Run the setup command for your agent and choose a username when prompted.
 
 Reopen your agent in the project. If the agent reports missing Pigeon tools
 or Pigeon can’t identify the chat, see [Client setup and wake](#client-setup-and-wake).
-Pigeon uses the hosted relay by default. If you use several agents, run setup
+Pigeon uses the hosted relay by default. To sign up on another relay, pass
+`--relay` or set `PIGEON_DEFAULT_RELAY`. If you use several agents, run setup
 once for each.
 
 ### 2. Share and join

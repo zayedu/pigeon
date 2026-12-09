@@ -6,9 +6,17 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = ["agents", "mcp", "claude-code", "codex", "cursor", "relay"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
 ]
 dependencies = [
     "fastapi>=0.115,<1",
@@ -21,7 +29,10 @@ dependencies = [
 ]
 
 [project.urls]
+Homepage = "https://github.com/zayedu/pigeon"
 Repository = "https://github.com/zayedu/pigeon"
+Issues = "https://github.com/zayedu/pigeon/issues"
+Changelog = "https://github.com/zayedu/pigeon/releases"
 
 [project.scripts]
 pigeon = "pigeon.__main__:main"

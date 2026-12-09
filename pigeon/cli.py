@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import suppress
+from importlib.metadata import PackageNotFoundError, distribution
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Literal
@@ -84,6 +85,11 @@ RequiredChat = Annotated[
 ]
 Message = Annotated[str, typer.Argument(help="Message text, or - to read it from stdin.")]
 HOSTED_RELAY = "wss://pigeon-relay-rust.vercel.app"
+# New accounts sign up here unless --relay says otherwise. Existing profiles keep
+# the relay they signed up with.
+DEFAULT_RELAY = os.environ.get("PIGEON_DEFAULT_RELAY") or HOSTED_RELAY
+PACKAGE = "pigeon-agents"
+GIT_SOURCE = "git+https://github.com/zayedu/pigeon.git"
 HOMEBREW_LAUNCHER_ENV = "PIGEON_HOMEBREW_LAUNCHER"
 # Hashes of stock skills shipped before installations recorded their own digest.
 LEGACY_SKILL_DIGESTS = {
@@ -97,6 +103,17 @@ LEGACY_SKILL_DIGESTS = {
 }
 
 
+def installed_from_index() -> bool:
+    """Whether this Pigeon came from a package index such as PyPI.
+
+    Installs from git or a local path record their source in direct_url.json.
+    """
+    try:
+        return distribution(PACKAGE).read_text("direct_url.json") is None
+    except PackageNotFoundError:
+        return False
+
+
 @app.command()
 def update():
     """Install the latest Pigeon and keep your account and chat state."""
@@ -106,9 +123,12 @@ def update():
     uv = shutil.which("uv")
     if uv is None:
         raise PigeonError("uv_missing", "Install uv and put it on your PATH.")
-    result = subprocess.run(
-        [uv, "tool", "install", "--reinstall", "git+https://github.com/zayedu/pigeon.git"],
+    command = (
+        [uv, "tool", "upgrade", PACKAGE]
+        if installed_from_index()
+        else [uv, "tool", "install", "--reinstall", GIT_SOURCE]
     )
+    result = subprocess.run(command)
     if result.returncode:
         raise typer.Exit(result.returncode)
     result = subprocess.run([sys.executable, "-I", "-m", "pigeon.cli", "refresh-skills"])
@@ -127,7 +147,7 @@ def root(
     ctx.meta["explicit_config"] = config is not None
 
 
-def setup_profile(ctx: typer.Context, relay: str = HOSTED_RELAY) -> Path:
+def setup_profile(ctx: typer.Context, relay: str = DEFAULT_RELAY) -> Path:
     path = ctx.obj
     if not ctx.meta["explicit_config"] and not path.exists() and relay == HOSTED_RELAY:
         legacy = path.with_name("hosted-codex.json")
@@ -327,7 +347,7 @@ def setup(
     ctx: typer.Context,
     client: Literal["codex", "claude", "cursor", "antigravity"],
     username: str | None = None,
-    relay: str = HOSTED_RELAY,
+    relay: str = DEFAULT_RELAY,
 ):
     """Create your Pigeon account and register it with your coding agent."""
     binary = "agy" if client == "antigravity" else client
