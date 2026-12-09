@@ -17,7 +17,9 @@ from websockets.asyncio.server import unix_serve
 
 from pigeon.client import open_client
 from pigeon.config import Config
+from pigeon.mcp import LeasedTurn
 from pigeon.models import (
+    LEASE,
     Cancel,
     Context,
     Finish,
@@ -27,7 +29,6 @@ from pigeon.models import (
     Share,
     Submit,
     Take,
-    Turn,
     Watch,
 )
 from pigeon.wake import WAKE_PROMPT, listen, native_codex_wake
@@ -260,8 +261,12 @@ def test_invite_and_session_reply(relay, tmp_path):
             await caller.turn(request)
             received = await mcp.call_tool("pigeon_receive", {})
             assert not received.isError
-            turn = Turn.model_validate(received.structuredContent["result"])
+            turn = LeasedTurn.model_validate(received.structuredContent["result"])
             assert turn.request.content == request.message
+            # The lease shows as a countdown, since a model cannot read the clock.
+            remaining = received.structuredContent["result"]["seconds_remaining"]
+            assert LEASE - 30 <= remaining <= LEASE
+            assert f'"seconds_remaining":{remaining}' in received.content[0].text
 
             unrelated = await mcp.call_tool(
                 "pigeon_answer", {"message_id": str(uuid4()), "message": "Wrong request"}
@@ -273,6 +278,7 @@ def test_invite_and_session_reply(relay, tmp_path):
                 "pigeon_answer", {"message_id": str(request.message_id), "message": answer}
             )
             assert not replied.isError
+            assert replied.structuredContent["seconds_remaining"] is None
             completed = await caller.turn(Inspect(conversation_id=request.conversation_id))
             assert completed.status == "completed"
             assert completed.response.content == answer
@@ -317,16 +323,16 @@ def test_session_key_between_two_chats_with_the_same_profile(relay, tmp_path):
                     reviewer.call_tool("pigeon_ask", {"to": destination, "message": "Why cache?"})
                 )
                 received = await owner.call_tool("pigeon_receive", {})
-                turn = Turn.model_validate(received.structuredContent["result"])
+                turn = LeasedTurn.model_validate(received.structuredContent["result"])
                 assert turn.request.content == "Why cache?"
                 answer = await owner.call_tool(
                     "pigeon_answer",
                     {"message_id": str(turn.request.id), "message": "To save time."},
                 )
                 assert not answer.isError
-            assert Turn.model_validate(question.result().structuredContent).response.content == (
-                "To save time."
-            )
+            assert LeasedTurn.model_validate(
+                question.result().structuredContent
+            ).response.content == ("To save time.")
 
     asyncio.run(exchange())
 
@@ -618,7 +624,7 @@ def test_shared_chat_wakes_without_calling_receive(relay, tmp_path):
                 await reviewer.turn(Inspect(conversation_id=question.request.conversation_id))
             ).status == "queued"
             received = await owner.call_tool("pigeon_receive", {"wait": 0})
-            assert Turn.model_validate(received.structuredContent["result"]).request.id == (
+            assert LeasedTurn.model_validate(received.structuredContent["result"]).request.id == (
                 question.request.id
             )
 
@@ -914,7 +920,7 @@ def test_two_chats_alternate_follow_ups_and_keep_separate_sessions(relay, tmp_pa
                     pending = tasks.create_task(sender.call_tool(tool, {"message": text}))
                     received = await receiver.call_tool("pigeon_receive", {})
                     assert not received.isError, received.content
-                    turn = Turn.model_validate(received.structuredContent["result"])
+                    turn = LeasedTurn.model_validate(received.structuredContent["result"])
                     answered = await receiver.call_tool(
                         "pigeon_answer",
                         {"message_id": str(turn.request.id), "message": reply},
@@ -922,7 +928,7 @@ def test_two_chats_alternate_follow_ups_and_keep_separate_sessions(relay, tmp_pa
                     assert not answered.isError, answered.content
                 response = pending.result()
                 assert not response.isError, response.content
-                return Turn.model_validate(response.structuredContent)
+                return LeasedTurn.model_validate(response.structuredContent)
 
             first = await exchange_turn(
                 alice, bob, "pigeon_ask", "Can you review the cache?", "Yes."

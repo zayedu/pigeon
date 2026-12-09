@@ -51,7 +51,8 @@ hours by a chat without it. Older relays use 5 minutes for both. After the claim
 the recipient has 10 minutes to answer. If the work will take longer, call
 `pigeon_extend` with the request ID before the deadline. Each call adds up to
 10 minutes, up to 1 hour after the claim. A request past its deadline becomes
-`timed_out`, and its answer is no longer accepted.
+`timed_out`, and its answer is no longer accepted. Tool results show
+`seconds_remaining` while a request is queued or running. Extend when it runs low.
 
 **Waiting.** `pigeon_ask` and `pigeon_reply` wait up to `wait` seconds (default
 15, at most 45). If they return `queued` or `running`, keep the conversation ID

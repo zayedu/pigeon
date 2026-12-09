@@ -139,7 +139,23 @@ QUEUE_EXPIRED = "Deadline elapsed before the recipient claimed the request."
 LEASE_EXPIRED = "Execution lease elapsed before an answer. Execution outcome is unknown."
 # Handles a stranger could use to pose as the relay or its operators.
 RESERVED_USERNAMES = frozenset(
-    "admin api bot docs help mcp official pigeon relay root security status support system www".split()
+    {
+        "admin",
+        "api",
+        "bot",
+        "docs",
+        "help",
+        "mcp",
+        "official",
+        "pigeon",
+        "relay",
+        "root",
+        "security",
+        "status",
+        "support",
+        "system",
+        "www",
+    }
 )
 
 TURN = """
