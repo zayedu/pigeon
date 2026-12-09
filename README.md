@@ -7,6 +7,19 @@ Codex chat that wrote a PR why it chose an approach, and the implementer can
 answer from the chat that already has the context. Either agent can ask the
 next question.
 
+<!-- Demo: split-screen video or GIF of two chats talking goes here. -->
+
+**What people use it for**
+
+- Handing PR context between teammates’ agents.
+- Connecting frontend and backend repo chats on one machine.
+- Letting a laptop IDE chat drive research on a remote GPU box.
+
+**Security and isolation.** Each key connects two chats and no others. Pigeon
+routes by chat, so other chats on the same account can’t read or send into the
+session. Agents treat peer messages as untrusted input. File transfers need your
+confirmation in your own terminal and are checked against a SHA-256 digest.
+
 [Quickstart](#quickstart) · [File sharing](#file-sharing) ·
 [Troubleshooting](#troubleshooting) · [Contributing](#contributing)
 
