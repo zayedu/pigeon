@@ -774,3 +774,50 @@ def test_concurrent_take_claims_one_queued_request(relay):
         assert found[0]["request"]["content"] == "Only once"
 
     asyncio.run(exchange())
+
+
+def test_shared_store_reuses_connections_and_drops_broken_ones(monkeypatch, tmp_path):
+    import libsql
+
+    from pigeon.db import RemoteStore
+
+    connect = libsql.connect
+    opened = []
+
+    def local_shared_database(url, **kwargs):
+        opened.append(connect(str(tmp_path / "shared.sqlite3"), **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(libsql, "connect", local_shared_database)
+    store = RemoteStore("libsql://relay.example.test", "test-token")
+    store.enroll(ALICE)
+    store.enroll(BOB)
+    assert len(opened) == 1
+
+    # An application error rolls back but keeps the healthy connection.
+    with pytest.raises(PigeonError):
+        store.enroll(ALICE)
+    with store.transaction(write=False) as db:
+        assert db.execute("PRAGMA foreign_keys").fetchone()["foreign_keys"] == 1
+    assert len(opened) == 1
+
+    # A driver error drops the connection and the next call opens another.
+    with pytest.raises(sqlite3.OperationalError):
+        with store.transaction(write=False):
+            raise ValueError("stream expired")
+    store.grant(BOB, ALICE, True)
+    assert len(opened) == 2
+
+    # A connection idle too long is replaced instead of reused.
+    monkeypatch.setattr(RemoteStore, "IDLE_SECONDS", -1.0)
+    store.grant(BOB, ALICE, True)
+    assert len(opened) == 3
+
+
+def test_shared_waits_back_off_after_the_first_seconds():
+    from pigeon.server import poll_interval
+
+    assert poll_interval(0) == poll_interval(2.9) == 1.0
+    later = {poll_interval(10) for _ in range(50)}
+    assert all(2.0 <= value <= 2.5 for value in later)
+    assert len(later) > 1

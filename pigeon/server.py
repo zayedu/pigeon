@@ -1,5 +1,6 @@
 import asyncio
 import os
+import random
 import sqlite3
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
@@ -40,6 +41,16 @@ from .models import (
     Watch,
     command,
 )
+
+
+def poll_interval(elapsed: float) -> float:
+    """How long a shared-store wait sleeps before checking the database again.
+
+    Hosted instances cannot signal each other, so waits poll. Recent waits poll
+    every second for snappy turns; older ones back off with jitter so many idle
+    listeners do not read the database in lockstep.
+    """
+    return 1.0 if elapsed < 3 else 2.0 + random.random() * 0.5
 
 
 def create_app(path: Path | None) -> FastAPI:
@@ -96,7 +107,9 @@ def create_app(path: Path | None) -> FastAPI:
     async def signup(request: Request, form: Signup):
         source = request.client.host if request.client else "unknown"
         if os.environ.get("VERCEL") == "1":
-            source = request.headers.get("x-vercel-forwarded-for", source)
+            # The header can list a proxy chain; the first entry is the client.
+            forwarded = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
+            source = forwarded or source
         try:
             return await storage(store.signup, token_hash(source), form.username)
         except PigeonError as exc:
@@ -175,7 +188,8 @@ def create_app(path: Path | None) -> FastAPI:
 
     async def dispatch(agent: str, digest: str, frame: Command):
         if isinstance(frame, (Inspect, Take, Watch, ActivityWatch)):
-            until = monotonic() + frame.wait
+            started = monotonic()
+            until = started + frame.wait
             while True:
                 if not isinstance(frame, ActivityWatch) and (
                     await storage(store.authenticate, digest) != agent
@@ -205,7 +219,9 @@ def create_app(path: Path | None) -> FastAPI:
                 if remaining <= 0:
                     return result
                 try:
-                    await asyncio.wait_for(event.wait(), min(1, remaining) if shared else remaining)
+                    if shared:
+                        remaining = min(poll_interval(monotonic() - started), remaining)
+                    await asyncio.wait_for(event.wait(), remaining)
                 except TimeoutError:
                     if monotonic() >= until:
                         return result
