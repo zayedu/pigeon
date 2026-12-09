@@ -1,10 +1,12 @@
 import asyncio
 import os
+import random
 import sqlite3
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from time import monotonic
+from urllib.parse import quote
 from uuid import UUID
 
 import uvicorn
@@ -16,8 +18,8 @@ from .client import is_loopback
 from .db import open_store, token_hash
 from .models import (
     ACTIVE,
-    MAX_ATTACHMENT,
     MAX_FRAME,
+    MAX_LARGE_ATTACHMENT,
     RELAY_FEATURES,
     ActivityWatch,
     Cancel,
@@ -40,6 +42,16 @@ from .models import (
     Watch,
     command,
 )
+
+
+def poll_interval(elapsed: float) -> float:
+    """How long a shared-store wait sleeps before checking the database again.
+
+    Hosted instances cannot signal each other, so waits poll. Recent waits poll
+    every second for snappy turns; older ones back off with jitter so many idle
+    listeners do not read the database in lockstep.
+    """
+    return 1.0 if elapsed < 3 else 2.0 + random.random() * 0.5
 
 
 def create_app(path: Path | None) -> FastAPI:
@@ -96,7 +108,9 @@ def create_app(path: Path | None) -> FastAPI:
     async def signup(request: Request, form: Signup):
         source = request.client.host if request.client else "unknown"
         if os.environ.get("VERCEL") == "1":
-            source = request.headers.get("x-vercel-forwarded-for", source)
+            # The header can list a proxy chain; the first entry is the client.
+            forwarded = request.headers.get("x-vercel-forwarded-for", "").split(",")[0].strip()
+            source = forwarded or source
         try:
             return await storage(store.signup, token_hash(source), form.username)
         except PigeonError as exc:
@@ -143,15 +157,17 @@ def create_app(path: Path | None) -> FastAPI:
             raise HTTPException(400, "Use a plain filename of at most 120 characters.")
         data = bytearray()
         async for chunk in request.stream():
-            if len(data) + len(chunk) > MAX_ATTACHMENT:
-                raise HTTPException(413, "Attachment exceeds 1 MiB.")
+            if len(data) + len(chunk) > MAX_LARGE_ATTACHMENT:
+                raise HTTPException(413, "Attachment exceeds 4 MiB.")
             data.extend(chunk)
         try:
             return await storage(
                 store.upload_attachment, agent, str(conversation_id), filename, bytes(data)
             )
         except PigeonError as exc:
-            code = {"not_found": 404, "unsupported": 409, "limit": 429}.get(exc.code, 400)
+            code = {"not_found": 404, "unsupported": 409, "limit": 429, "size": 413}.get(
+                exc.code, 400
+            )
             raise HTTPException(code, str(exc)) from None
 
     @app.get("/v1/sessions/{conversation_id}/attachments/{attachment_id}")
@@ -168,6 +184,8 @@ def create_app(path: Path | None) -> FastAPI:
             media_type="application/octet-stream",
             headers={
                 "X-Pigeon-SHA256": row["digest"],
+                # Percent-encoded, since a header must be Latin-1.
+                "X-Pigeon-Filename": quote(row["filename"], safe=""),
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
@@ -175,7 +193,8 @@ def create_app(path: Path | None) -> FastAPI:
 
     async def dispatch(agent: str, digest: str, frame: Command):
         if isinstance(frame, (Inspect, Take, Watch, ActivityWatch)):
-            until = monotonic() + frame.wait
+            started = monotonic()
+            until = started + frame.wait
             while True:
                 if not isinstance(frame, ActivityWatch) and (
                     await storage(store.authenticate, digest) != agent
@@ -205,7 +224,9 @@ def create_app(path: Path | None) -> FastAPI:
                 if remaining <= 0:
                     return result
                 try:
-                    await asyncio.wait_for(event.wait(), min(1, remaining) if shared else remaining)
+                    if shared:
+                        remaining = min(poll_interval(monotonic() - started), remaining)
+                    await asyncio.wait_for(event.wait(), remaining)
                 except TimeoutError:
                     if monotonic() >= until:
                         return result

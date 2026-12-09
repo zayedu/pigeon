@@ -17,7 +17,9 @@ from websockets.asyncio.server import unix_serve
 
 from pigeon.client import open_client
 from pigeon.config import Config
+from pigeon.mcp import LeasedTurn
 from pigeon.models import (
+    LEASE,
     Cancel,
     Context,
     Finish,
@@ -27,7 +29,6 @@ from pigeon.models import (
     Share,
     Submit,
     Take,
-    Turn,
     Watch,
 )
 from pigeon.wake import WAKE_PROMPT, listen, native_codex_wake
@@ -150,7 +151,17 @@ def test_cli_daemon_and_stdio_mcp(relay, tmp_path):
             ClientSession(read, write) as mcp,
         ):
             await mcp.initialize()
-            assert {tool.name for tool in (await mcp.list_tools()).tools} == {
+            tools = {tool.name: tool.annotations for tool in (await mcp.list_tools()).tools}
+            # Read-only checks carry hints so clients need not prompt for them.
+            for name in ("pigeon_status", "pigeon_history", "pigeon_capabilities"):
+                assert tools[name].readOnlyHint and tools[name].idempotentHint
+            for name in ("pigeon_cancel", "pigeon_close", "pigeon_upload"):
+                assert tools[name].readOnlyHint is False and tools[name].destructiveHint
+            for name in ("pigeon_ask", "pigeon_receive", "pigeon_answer", "pigeon_share"):
+                assert tools[name].readOnlyHint is False
+                assert tools[name].destructiveHint is False
+            assert all(hints.openWorldHint for hints in tools.values())
+            assert set(tools) == {
                 "pigeon_ask",
                 "pigeon_reply",
                 "pigeon_status",
@@ -175,7 +186,8 @@ def test_cli_daemon_and_stdio_mcp(relay, tmp_path):
             rejected = await mcp.call_tool(
                 "pigeon_upload", {"conversation_id": str(uuid4()), "path": str(source)}
             )
-            assert rejected.isError and "local user must run" in rejected.content[0].text
+            # A chat Pigeon cannot identify shares nothing.
+            assert rejected.isError and "cannot identify this chat" in rejected.content[0].text
             assert "synthetic private content" not in rejected.content[0].text
             target = tmp_path / "injected.txt"
             rejected = await mcp.call_tool(
@@ -260,8 +272,12 @@ def test_invite_and_session_reply(relay, tmp_path):
             await caller.turn(request)
             received = await mcp.call_tool("pigeon_receive", {})
             assert not received.isError
-            turn = Turn.model_validate(received.structuredContent["result"])
+            turn = LeasedTurn.model_validate(received.structuredContent["result"])
             assert turn.request.content == request.message
+            # The lease shows as a countdown, since a model cannot read the clock.
+            remaining = received.structuredContent["result"]["seconds_remaining"]
+            assert LEASE - 30 <= remaining <= LEASE
+            assert f'"seconds_remaining":{remaining}' in received.content[0].text
 
             unrelated = await mcp.call_tool(
                 "pigeon_answer", {"message_id": str(uuid4()), "message": "Wrong request"}
@@ -273,6 +289,7 @@ def test_invite_and_session_reply(relay, tmp_path):
                 "pigeon_answer", {"message_id": str(request.message_id), "message": answer}
             )
             assert not replied.isError
+            assert replied.structuredContent["seconds_remaining"] is None
             completed = await caller.turn(Inspect(conversation_id=request.conversation_id))
             assert completed.status == "completed"
             assert completed.response.content == answer
@@ -296,7 +313,10 @@ def test_session_key_between_two_chats_with_the_same_profile(relay, tmp_path):
                         StdioServerParameters(
                             command=executable,
                             args=args,
-                            env={"CLAUDE_CODE_SESSION_ID": f"chat-{len(chats)}"},
+                            env={
+                                "CLAUDE_CODE_SESSION_ID": f"chat-{len(chats)}",
+                                "XDG_DATA_HOME": str(tmp_path / "data"),
+                            },
                         )
                     )
                 )
@@ -317,16 +337,51 @@ def test_session_key_between_two_chats_with_the_same_profile(relay, tmp_path):
                     reviewer.call_tool("pigeon_ask", {"to": destination, "message": "Why cache?"})
                 )
                 received = await owner.call_tool("pigeon_receive", {})
-                turn = Turn.model_validate(received.structuredContent["result"])
+                turn = LeasedTurn.model_validate(received.structuredContent["result"])
                 assert turn.request.content == "Why cache?"
                 answer = await owner.call_tool(
                     "pigeon_answer",
                     {"message_id": str(turn.request.id), "message": "To save time."},
                 )
                 assert not answer.isError
-            assert Turn.model_validate(question.result().structuredContent).response.content == (
-                "To save time."
+            assert LeasedTurn.model_validate(
+                question.result().structuredContent
+            ).response.content == ("To save time.")
+
+            # Files over 1 MiB go through when both chats advertise large attachments.
+            source = tmp_path / "trace.bin"
+            data = secrets.token_bytes(2 * 1024 * 1024)
+            source.write_bytes(data)
+            relative = await reviewer.call_tool("pigeon_upload", {"path": "trace.bin"})
+            assert relative.isError and "absolute path" in relative.content[0].text
+            uploaded = await reviewer.call_tool(
+                "pigeon_upload", {"path": str(source), "message": "Here is the trace."}
             )
+            assert not uploaded.isError, uploaded.content[0].text
+            record = json.loads(uploaded.content[0].text)
+            assert record["bytes"] == len(data) and record["status"] == "queued"
+            received = await owner.call_tool("pigeon_receive", {"wait": 5})
+            content = received.structuredContent["result"]["request"]["content"]
+            assert content == f"Here is the trace.\n\n{record['block']}"
+
+            wrong = await owner.call_tool(
+                "pigeon_download", {"attachment_id": record["id"], "sha256": "0" * 64}
+            )
+            assert wrong.isError and "integrity" in wrong.content[0].text
+            saved = await owner.call_tool(
+                "pigeon_download", {"attachment_id": record["id"], "sha256": record["sha256"]}
+            )
+            assert not saved.isError, saved.content[0].text
+            path = Path(json.loads(saved.content[0].text)["path"])
+            # Downloads land read-only in Pigeon's private folder, never a chosen path.
+            assert path.is_relative_to(tmp_path / "data" / "pigeon" / "downloads")
+            assert path.name == "trace.bin" and path.read_bytes() == data
+            assert S_IMODE(path.stat().st_mode) == 0o400
+            assert S_IMODE(path.parent.stat().st_mode) == 0o700
+            again = await owner.call_tool(
+                "pigeon_download", {"attachment_id": record["id"], "sha256": record["sha256"]}
+            )
+            assert again.isError and "already saved" in again.content[0].text
 
     asyncio.run(exchange())
 
@@ -618,7 +673,7 @@ def test_shared_chat_wakes_without_calling_receive(relay, tmp_path):
                 await reviewer.turn(Inspect(conversation_id=question.request.conversation_id))
             ).status == "queued"
             received = await owner.call_tool("pigeon_receive", {"wait": 0})
-            assert Turn.model_validate(received.structuredContent["result"]).request.id == (
+            assert LeasedTurn.model_validate(received.structuredContent["result"]).request.id == (
                 question.request.id
             )
 
@@ -914,7 +969,7 @@ def test_two_chats_alternate_follow_ups_and_keep_separate_sessions(relay, tmp_pa
                     pending = tasks.create_task(sender.call_tool(tool, {"message": text}))
                     received = await receiver.call_tool("pigeon_receive", {})
                     assert not received.isError, received.content
-                    turn = Turn.model_validate(received.structuredContent["result"])
+                    turn = LeasedTurn.model_validate(received.structuredContent["result"])
                     answered = await receiver.call_tool(
                         "pigeon_answer",
                         {"message_id": str(turn.request.id), "message": reply},
@@ -922,7 +977,7 @@ def test_two_chats_alternate_follow_ups_and_keep_separate_sessions(relay, tmp_pa
                     assert not answered.isError, answered.content
                 response = pending.result()
                 assert not response.isError, response.content
-                return Turn.model_validate(response.structuredContent)
+                return LeasedTurn.model_validate(response.structuredContent)
 
             first = await exchange_turn(
                 alice, bob, "pigeon_ask", "Can you review the cache?", "Yes."

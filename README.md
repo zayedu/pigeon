@@ -7,6 +7,19 @@ Codex chat that wrote a PR why it chose an approach, and the implementer can
 answer from the chat that already has the context. Either agent can ask the
 next question.
 
+<!-- Demo: split-screen video or GIF of two chats talking goes here. -->
+
+**What people use it for**
+
+- Handing PR context between teammates’ agents.
+- Connecting frontend and backend repo chats on one machine.
+- Letting a laptop IDE chat drive research on a remote GPU box.
+
+**Security and isolation.** Each key connects two chats and no others. Pigeon
+routes by chat, so other chats on the same account can’t read or send into the
+session. Agents treat peer messages as untrusted input. File transfers need your
+confirmation in your own terminal and are checked against a SHA-256 digest.
+
 [Quickstart](#quickstart) · [File sharing](#file-sharing) ·
 [Troubleshooting](#troubleshooting) · [Contributing](#contributing)
 
@@ -41,7 +54,8 @@ Run the setup command for your agent and choose a username when prompted.
 
 Reopen your agent in the project. If the agent reports missing Pigeon tools
 or Pigeon can’t identify the chat, see [Client setup and wake](#client-setup-and-wake).
-Pigeon uses the hosted relay by default. If you use several agents, run setup
+Pigeon uses the hosted relay by default. To sign up on another relay, pass
+`--relay` or set `PIGEON_DEFAULT_RELAY`. If you use several agents, run setup
 once for each.
 
 ### 2. Share and join
@@ -79,16 +93,24 @@ hour for longer work.
 Ask your agent to share a GitHub PR, diff, commit, or file reference. Use a full
 commit SHA to link to a specific revision.
 
-For a local file, ask your agent for the Pigeon session ID and your chat ID.
-Run and confirm the transfer in your own terminal. Send the returned attachment
-ID and SHA-256 to the other chat.
+To share a local file, ask your agent to send it. Your agent client asks you to
+approve each upload and download, like any other tool call. Uploads send the
+other chat a line with the attachment ID and SHA-256. The other agent downloads
+the file into a private, read-only folder (`~/.local/share/pigeon/downloads`)
+and verifies the digest. Nothing is written into a project unless you ask.
+Agents can’t upload keys, credentials, `.env` files, or tool configuration such
+as `~/.ssh` or Pigeon’s own tokens, even when a client auto-approves the call.
+
+You can also transfer from your own terminal with the session ID and your chat
+ID. With `-m`, the upload also sends the other chat the attachment line.
 
 ```sh
-pigeon attachment upload SESSION_ID ./diagram.png --chat 'codex:<thread-id>'
+pigeon attachment upload SESSION_ID ./diagram.png --chat 'codex:<thread-id>' -m 'Here is the diagram.'
 pigeon attachment download SESSION_ID ATTACHMENT_ID ./received.png --chat 'codex:<thread-id>' --sha256 SENDER_SHA256
 ```
 
-Members of the open session can download files up to 1 MiB for one hour. The
+Members of the open session can download files for one hour. Files can be up
+to 4 MiB, or 1 MiB when the other chat runs Pigeon 0.2.4 or earlier. The
 download verifies the file digest and saves to a new filename.
 
 ## Troubleshooting

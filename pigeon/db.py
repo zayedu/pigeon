@@ -5,7 +5,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,6 +16,7 @@ from .models import (
     MANUAL_QUEUE_TIMEOUT,
     MAX_ATTACHMENT,
     MAX_FRAME,
+    MAX_LARGE_ATTACHMENT,
     MAX_RUN,
     QUEUE_TIMEOUT,
     ActivityWatch,
@@ -137,6 +138,26 @@ INVALID_KEY = "This session key is invalid, expired, or in use."
 UNAVAILABLE = "Recipient is unavailable or has not allowed you."
 QUEUE_EXPIRED = "Deadline elapsed before the recipient claimed the request."
 LEASE_EXPIRED = "Execution lease elapsed before an answer. Execution outcome is unknown."
+# Handles a stranger could use to pose as the relay or its operators.
+RESERVED_USERNAMES = frozenset(
+    {
+        "admin",
+        "api",
+        "bot",
+        "docs",
+        "help",
+        "mcp",
+        "official",
+        "pigeon",
+        "relay",
+        "root",
+        "security",
+        "status",
+        "support",
+        "system",
+        "www",
+    }
+)
 
 TURN = """
 SELECT t.id, t.conversation_id, t.request, t.submitted_context, t.timeout, t.created_at,
@@ -150,6 +171,14 @@ SELECT t.id, t.conversation_id, t.request, t.submitted_context, t.timeout, t.cre
           AS follow_up
 FROM turns t JOIN conversations c ON c.id = t.conversation_id
 """
+
+
+def env_limit(name: str, default: int) -> int:
+    """An operator-set limit from the environment, falling back to the default."""
+    try:
+        return max(0, int(os.environ.get(name, "")))
+    except ValueError:
+        return default
 
 
 def token_hash(token: str) -> str:
@@ -283,9 +312,15 @@ class Store:
         day = int(time.time() // 86400)
         agent = f"@{username}/agent"
         token = secrets.token_urlsafe(32)
+        if username in RESERVED_USERNAMES:
+            raise PigeonError("username_taken", "That username is reserved.")
+        limits = (
+            (source, env_limit("PIGEON_IP_SIGNUP_LIMIT", 20)),
+            ("all", env_limit("PIGEON_DAILY_SIGNUP_LIMIT", 5000)),
+        )
         with self.transaction() as db:
             db.execute("DELETE FROM signup_limits WHERE day<?", (day,))
-            for bucket, limit in ((source, 20), ("all", 500)):
+            for bucket, limit in limits:
                 row = db.execute(
                     "SELECT count FROM signup_limits WHERE source=?", (bucket,)
                 ).fetchone()
@@ -809,20 +844,28 @@ class Store:
         }
 
     def upload_attachment(self, agent: str, conversation_id: str, filename: str, data: bytes):
-        if not 0 < len(data) <= MAX_ATTACHMENT:
-            raise PigeonError("size", "Attachment must be between 1 byte and 1 MiB.")
+        if not data:
+            raise PigeonError("size", "Attachment must not be empty.")
         now = time.time()
         digest = hashlib.sha256(data).hexdigest()
         attachment_id = str(uuid4())
         expires = now + 3600
         account = agent.partition("/")[0]
         with self.transaction() as db:
+            # A peer that never advertised, such as a terminal-only chat, may still
+            # download. Refuse only a peer that advertised without attachments.
             features, _ = advertisement(db, self.session_peer(db, agent, conversation_id)) or (
-                [],
+                None,
                 0,
             )
-            if "attachments" not in features:
+            if features is not None and "attachments" not in features:
                 raise PigeonError("unsupported", "Peer attachment support is unavailable.")
+            if features and "large_attachments" in features:
+                limit, label = MAX_LARGE_ATTACHMENT, "4 MiB"
+            else:
+                limit, label = MAX_ATTACHMENT, "1 MiB"
+            if len(data) > limit:
+                raise PigeonError("size", f"The peer accepts attachments up to {label}.")
             db.execute("DELETE FROM attachments WHERE expires_at<=?", (now,))
             count = db.execute(
                 "SELECT COUNT(*) AS n FROM attachments WHERE conversation_id=?",
@@ -843,7 +886,11 @@ class Store:
             total = db.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(length(data)), 0) AS bytes FROM attachments"
             ).fetchone()
-            if total["n"] >= 256 or total["bytes"] + len(data) > 64 * MAX_ATTACHMENT:
+            if (
+                total["n"] >= env_limit("PIGEON_RELAY_ATTACHMENT_FILES", 256)
+                or total["bytes"] + len(data)
+                > env_limit("PIGEON_RELAY_ATTACHMENT_MB", 64) * MAX_ATTACHMENT
+            ):
                 raise PigeonError("limit", "Relay attachment storage is full. Try again later.")
             db.execute(
                 "INSERT INTO attachments VALUES (?, ?, ?, ?, ?, ?)",
@@ -856,7 +903,7 @@ class Store:
         with self.transaction(write=False) as db:
             self.session_peer(db, agent, conversation_id)
             row = db.execute(
-                """SELECT digest, data FROM attachments
+                """SELECT filename, digest, data FROM attachments
                    WHERE id=? AND conversation_id=? AND expires_at>?""",
                 (attachment_id, conversation_id, time.time()),
             ).fetchone()
@@ -988,35 +1035,76 @@ class _RemoteConnection:
 
 
 class RemoteStore(Store):
+    # Reuse a connection only briefly, so a remote stream the server has
+    # dropped is replaced before it fails a request.
+    IDLE_SECONDS = 20.0
+
     def __init__(self, url: str, token: str):
         if not url.startswith(("libsql://", "https://")) or not token:
             raise PigeonError("database_config", "Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.")
         self.url = url
         self.token = token
+        # Each connection costs a TLS handshake and a PRAGMA round trip, so each
+        # thread keeps one open, as the local store does.
+        self.idle = threading.local()
         with self.transaction() as db:
             apply_schema(db)
 
-    @contextmanager
-    def transaction(self, *, write: bool = True):
+    def connect(self):
         import libsql
 
-        connection = None
+        connection = libsql.connect(
+            self.url, auth_token=self.token, isolation_level=None, timeout=5
+        )
         try:
-            connection = libsql.connect(
-                self.url, auth_token=self.token, isolation_level=None, timeout=5
-            )
+            connection.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        connection, since = getattr(self.idle, "db", None) or (None, 0.0)
+        self.idle.db = None
+        if connection is not None and time.monotonic() - since > self.IDLE_SECONDS:
+            with suppress(Exception):
+                connection.close()
+            connection = None
+        try:
+            if connection is None:
+                connection = self.connect()
             db = _RemoteConnection(connection)
-            db.execute("PRAGMA foreign_keys=ON")
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
             if write:
                 db.execute("COMMIT")
         except (ValueError, RuntimeError) as exc:
-            raise sqlite3.OperationalError("Shared database request failed.") from exc
-        finally:
+            # The stream may be broken, so drop the connection.
             if connection is not None:
-                connection.close()
+                with suppress(Exception):
+                    connection.close()
+            raise sqlite3.OperationalError("Shared database request failed.") from exc
+        except PigeonError:
+            # An application refusal leaves the stream healthy, so keep it.
+            try:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+            except Exception:
+                with suppress(Exception):
+                    connection.close()
+            else:
+                self.idle.db = (connection, time.monotonic())
+            raise
+        except BaseException:
+            # Anything else, such as a reset socket or cancellation, may leave the
+            # stream unusable, so drop it.
+            if connection is not None:
+                with suppress(Exception):
+                    connection.close()
+            raise
+        self.idle.db = (connection, time.monotonic())
 
 
 def open_store(path: Path | None) -> Store:

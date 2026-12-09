@@ -100,3 +100,16 @@ def test_claude_fails_if_the_cli_announces_an_enabled_tool(claude_runtime):
     with pytest.raises(PigeonError) as exc:
         asyncio.run(claude_runtime.run(incoming_turn(), None))
     assert exc.value.code == "claude_tools"
+
+
+def test_claude_keeps_the_tool_error_when_the_exited_group_refuses_kill(
+    claude_runtime, monkeypatch
+):
+    def refuse(pid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr("pigeon.adapters.os.killpg", refuse)
+    (claude_runtime.cwd / "unsafe").touch()
+    with pytest.raises(PigeonError) as exc:
+        asyncio.run(claude_runtime.run(incoming_turn(), None))
+    assert exc.value.code == "claude_tools"
