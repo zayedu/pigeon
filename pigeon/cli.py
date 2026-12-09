@@ -268,13 +268,48 @@ def confirm_transfer(action: str, path: Path, conversation_id: UUID) -> Path:
 
 @attachment_app.command("upload")
 def attachment_upload(
-    ctx: typer.Context, conversation_id: UUID, source: Path, chat: Annotated[str, typer.Option()]
+    ctx: typer.Context,
+    conversation_id: UUID,
+    source: Path,
+    chat: Annotated[str, typer.Option()],
+    message: Annotated[
+        str | None,
+        typer.Option(
+            "--message",
+            "-m",
+            help="Also send this message to the peer with the attachment's details.",
+        ),
+    ] = None,
 ):
     """Upload a file selected and confirmed by the local user."""
     from .attachments import upload_file
 
+    # Leave room for the attachment line so a long message fails before upload.
+    if message is not None and (problem := message_problem(message + "\n\n" + "x" * 400)):
+        raise PigeonError("message_limit", problem)
     source = confirm_transfer("Upload", source, conversation_id)
-    show(upload_file(actor(ctx, chat), conversation_id, source))
+    inbox = actor(ctx, chat)
+    record = upload_file(inbox, conversation_id, source)
+    if message is None:
+        show(record)
+        return
+    text = f"{message}\n\n{record['block']}"
+
+    async def send():
+        # A session's first message needs the peer's address as well as the session.
+        peer = (await rpc(inbox, Capabilities(conversation_id=conversation_id)))["peer"]
+        return await ask_agent(
+            inbox.relay, inbox.token, text, to=peer, conversation_id=conversation_id, wait=0
+        )
+
+    try:
+        sent = asyncio.run(send())
+    except PigeonError as exc:
+        # The upload stands. Say so, so the block can go out with the next message.
+        record["send_error"] = str(exc)
+        show(record)
+        raise typer.Exit(1) from None
+    show({**record, "message_id": str(sent.request.id), "status": sent.status})
 
 
 @attachment_app.command("download")

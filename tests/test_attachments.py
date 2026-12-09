@@ -218,7 +218,7 @@ def run_approved_attachment(profile, *args):
                 process.kill()
                 process.communicate()
                 raise
-            assert process.returncode == 0, error
+            assert process.returncode == 0, output + error
     finally:
         os.close(master)
         os.close(terminal)
@@ -265,6 +265,22 @@ def test_attachment_cli_confirms_round_trip(relay, tmp_path):
         chat,
     )
     assert returned.read_bytes() == source.read_bytes()
+
+    # One step uploads and sends the details, so nobody copies the ID or digest.
+    sent = run_approved_attachment(
+        profile, "upload", session, str(source), "--chat", chat, "-m", "Here is the trace."
+    )
+    assert sent["status"] == "queued"
+
+    async def receive():
+        async with open_client(relay.url, relay.bob) as client:
+            return await client.receive(5, uuid4())
+
+    turn = asyncio.run(receive())
+    assert turn.request.content == f"Here is the trace.\n\n{sent['block']}"
+    assert f"id={sent['id']}" in sent["block"]
+    assert f"sha256={sent['sha256']}" in sent["block"]
+    assert 'name="input.txt"' in sent["block"]
 
 
 def test_upload_refuses_symlink_and_fifo(tmp_path, monkeypatch):

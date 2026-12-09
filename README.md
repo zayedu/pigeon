@@ -94,11 +94,11 @@ Ask your agent to share a GitHub PR, diff, commit, or file reference. Use a full
 commit SHA to link to a specific revision.
 
 For a local file, ask your agent for the Pigeon session ID and your chat ID.
-Run and confirm the transfer in your own terminal. Send the returned attachment
-ID and SHA-256 to the other chat.
+Run and confirm the transfer in your own terminal. With `-m`, the upload also
+sends the other chat a message with the attachment ID and SHA-256.
 
 ```sh
-pigeon attachment upload SESSION_ID ./diagram.png --chat 'codex:<thread-id>'
+pigeon attachment upload SESSION_ID ./diagram.png --chat 'codex:<thread-id>' -m 'Here is the diagram.'
 pigeon attachment download SESSION_ID ATTACHMENT_ID ./received.png --chat 'codex:<thread-id>' --sha256 SENDER_SHA256
 ```
 

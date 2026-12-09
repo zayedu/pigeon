@@ -62,7 +62,17 @@ def upload_file(config: Config, conversation_id: UUID, source: Path):
     if result["sha256"] != hashlib.sha256(data).hexdigest():
         raise PigeonError("integrity", "Relay reported a different attachment digest.")
     result["reference"] = f"pigeon-attachment:{result['id']}"
+    result["bytes"] = len(data)
+    result["block"] = attachment_block(result)
     return result
+
+
+def attachment_block(record: dict) -> str:
+    """One line a message can carry so the peer can fetch and verify the file."""
+    return (
+        f"[pigeon-attachment id={record['id']} name={json.dumps(record['filename'])} "
+        f"bytes={record['bytes']} sha256={record['sha256']}]"
+    )
 
 
 def download_file(
