@@ -15,7 +15,7 @@ from mcp.server.fastmcp import Context as MCPContext
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, Notification, TextContent
+from mcp.types import CallToolResult, Notification, TextContent, ToolAnnotations
 from pydantic import ConfigDict, Field, computed_field
 
 from . import cursor
@@ -136,6 +136,19 @@ def tool_error(exc: PigeonError) -> ToolError:
     return ToolError(text)
 
 
+# Hints let clients skip approval prompts for checks that change nothing.
+READ_ONLY_TOOLS = {"pigeon_capabilities", "pigeon_history", "pigeon_status"}
+DESTRUCTIVE_TOOLS = {"pigeon_cancel", "pigeon_close"}
+
+
+def annotations_for(name: str) -> ToolAnnotations:
+    if name in READ_ONLY_TOOLS:
+        return ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True)
+    return ToolAnnotations(
+        readOnlyHint=False, destructiveHint=name in DESTRUCTIVE_TOOLS, openWorldHint=True
+    )
+
+
 def tool(server: FastMCP, *, unsupported: str | None = None):
     """Register a tool that binds its chat first and reports Pigeon errors as tool errors.
 
@@ -156,7 +169,7 @@ def tool(server: FastMCP, *, unsupported: str | None = None):
             except OSError as exc:
                 raise ToolError(str(exc)) from None
 
-        return server.tool()(run)
+        return server.tool(annotations=annotations_for(function.__name__))(run)
 
     return register
 

@@ -151,7 +151,17 @@ def test_cli_daemon_and_stdio_mcp(relay, tmp_path):
             ClientSession(read, write) as mcp,
         ):
             await mcp.initialize()
-            assert {tool.name for tool in (await mcp.list_tools()).tools} == {
+            tools = {tool.name: tool.annotations for tool in (await mcp.list_tools()).tools}
+            # Read-only checks carry hints so clients need not prompt for them.
+            for name in ("pigeon_status", "pigeon_history", "pigeon_capabilities"):
+                assert tools[name].readOnlyHint and tools[name].idempotentHint
+            for name in ("pigeon_cancel", "pigeon_close"):
+                assert tools[name].readOnlyHint is False and tools[name].destructiveHint
+            for name in ("pigeon_ask", "pigeon_receive", "pigeon_answer", "pigeon_share"):
+                assert tools[name].readOnlyHint is False
+                assert tools[name].destructiveHint is False
+            assert all(hints.openWorldHint for hints in tools.values())
+            assert set(tools) == {
                 "pigeon_ask",
                 "pigeon_reply",
                 "pigeon_status",
