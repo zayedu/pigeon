@@ -31,6 +31,12 @@ def test_attachment_round_trip_is_scoped_to_an_open_session(relay, tmp_path):
     source = tmp_path / "diagram.png"
     data = b"\x89PNG\r\n\x1a\n\x00\xff"
     source.write_bytes(data)
+
+    async def advertise_without_attachments():
+        async with open_client(relay.url, peer.token) as client:
+            await client.call(Capabilities(features=["manual_inbox"]))
+
+    asyncio.run(advertise_without_attachments())
     with pytest.raises(PigeonError, match="Peer attachment support"):
         upload_file(owner, conversation, source)
 
@@ -110,6 +116,30 @@ def test_libsql_attachment_bytes_are_preserved(tmp_path, monkeypatch):
     downloaded = store.download_attachment("@bob/agent", session, record["id"])
     assert bytes(downloaded["data"]) == data
     assert downloaded["digest"] == record["sha256"]
+
+
+def test_peer_that_never_advertised_can_receive_attachments(identities):
+    # A terminal-only chat never advertises capabilities but can still download.
+    store, _, _ = identities
+    shared = store.share("@alice/codex", uuid4(), "t" * 43)
+    joined = store.redeem("@bob/claude", shared["key"], True)
+    record = store.upload_attachment(
+        shared["address"], joined["conversation_id"], "trace.txt", b"trace"
+    )
+    row = store.download_attachment("@bob/claude", joined["conversation_id"], record["id"])
+    assert bytes(row["data"]) == b"trace"
+
+
+def test_relay_attachment_ceiling_is_configurable(identities, monkeypatch):
+    store, _, _ = identities
+    monkeypatch.setenv("PIGEON_RELAY_ATTACHMENT_FILES", "1")
+    shared = store.share("@alice/codex", uuid4(), "c" * 43)
+    joined = store.redeem("@bob/claude", shared["key"], True)
+    store.upload_attachment(shared["address"], joined["conversation_id"], "a.txt", b"a")
+    with pytest.raises(PigeonError, match="Relay attachment storage is full"):
+        store.upload_attachment(shared["address"], joined["conversation_id"], "b.txt", b"b")
+    monkeypatch.setenv("PIGEON_RELAY_ATTACHMENT_FILES", "2")
+    store.upload_attachment(shared["address"], joined["conversation_id"], "b.txt", b"b")
 
 
 def test_same_account_byte_quota_is_atomic_across_chats(identities, monkeypatch):

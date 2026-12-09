@@ -172,8 +172,8 @@ FROM turns t JOIN conversations c ON c.id = t.conversation_id
 """
 
 
-def signup_limit(name: str, default: int) -> int:
-    """A daily signup cap from the environment, falling back to the default."""
+def env_limit(name: str, default: int) -> int:
+    """An operator-set limit from the environment, falling back to the default."""
     try:
         return max(0, int(os.environ.get(name, "")))
     except ValueError:
@@ -314,8 +314,8 @@ class Store:
         if username in RESERVED_USERNAMES:
             raise PigeonError("username_taken", "That username is reserved.")
         limits = (
-            (source, signup_limit("PIGEON_IP_SIGNUP_LIMIT", 20)),
-            ("all", signup_limit("PIGEON_DAILY_SIGNUP_LIMIT", 5000)),
+            (source, env_limit("PIGEON_IP_SIGNUP_LIMIT", 20)),
+            ("all", env_limit("PIGEON_DAILY_SIGNUP_LIMIT", 5000)),
         )
         with self.transaction() as db:
             db.execute("DELETE FROM signup_limits WHERE day<?", (day,))
@@ -851,11 +851,13 @@ class Store:
         expires = now + 3600
         account = agent.partition("/")[0]
         with self.transaction() as db:
+            # A peer that never advertised, such as a terminal-only chat, may still
+            # download. Refuse only a peer that advertised without attachments.
             features, _ = advertisement(db, self.session_peer(db, agent, conversation_id)) or (
-                [],
+                None,
                 0,
             )
-            if "attachments" not in features:
+            if features is not None and "attachments" not in features:
                 raise PigeonError("unsupported", "Peer attachment support is unavailable.")
             db.execute("DELETE FROM attachments WHERE expires_at<=?", (now,))
             count = db.execute(
@@ -877,7 +879,11 @@ class Store:
             total = db.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(length(data)), 0) AS bytes FROM attachments"
             ).fetchone()
-            if total["n"] >= 256 or total["bytes"] + len(data) > 64 * MAX_ATTACHMENT:
+            if (
+                total["n"] >= env_limit("PIGEON_RELAY_ATTACHMENT_FILES", 256)
+                or total["bytes"] + len(data)
+                > env_limit("PIGEON_RELAY_ATTACHMENT_MB", 64) * MAX_ATTACHMENT
+            ):
                 raise PigeonError("limit", "Relay attachment storage is full. Try again later.")
             db.execute(
                 "INSERT INTO attachments VALUES (?, ?, ?, ?, ?, ?)",
