@@ -93,16 +93,22 @@ hour for longer work.
 Ask your agent to share a GitHub PR, diff, commit, or file reference. Use a full
 commit SHA to link to a specific revision.
 
-For a local file, ask your agent for the Pigeon session ID and your chat ID.
-Run and confirm the transfer in your own terminal. With `-m`, the upload also
-sends the other chat a message with the attachment ID and SHA-256.
+To share a local file, ask your agent to send it. Your agent client asks you to
+approve each upload and download, like any other tool call. Uploads send the
+other chat a line with the attachment ID and SHA-256. The other agent downloads
+the file into a private, read-only folder (`~/.local/share/pigeon/downloads`)
+and verifies the digest. Nothing is written into a project unless you ask.
+
+You can also transfer from your own terminal with the session ID and your chat
+ID. With `-m`, the upload also sends the other chat the attachment line.
 
 ```sh
 pigeon attachment upload SESSION_ID ./diagram.png --chat 'codex:<thread-id>' -m 'Here is the diagram.'
 pigeon attachment download SESSION_ID ATTACHMENT_ID ./received.png --chat 'codex:<thread-id>' --sha256 SENDER_SHA256
 ```
 
-Members of the open session can download files up to 1 MiB for one hour. The
+Members of the open session can download files for one hour. Files can be up
+to 4 MiB, or 1 MiB when the other chat runs Pigeon 0.2.4 or earlier. The
 download verifies the file digest and saves to a new filename.
 
 ## Troubleshooting

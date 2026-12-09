@@ -186,7 +186,8 @@ def test_cli_daemon_and_stdio_mcp(relay, tmp_path):
             rejected = await mcp.call_tool(
                 "pigeon_upload", {"conversation_id": str(uuid4()), "path": str(source)}
             )
-            assert rejected.isError and "local user must run" in rejected.content[0].text
+            # A chat Pigeon cannot identify shares nothing.
+            assert rejected.isError and "cannot identify this chat" in rejected.content[0].text
             assert "synthetic private content" not in rejected.content[0].text
             target = tmp_path / "injected.txt"
             rejected = await mcp.call_tool(
@@ -312,7 +313,10 @@ def test_session_key_between_two_chats_with_the_same_profile(relay, tmp_path):
                         StdioServerParameters(
                             command=executable,
                             args=args,
-                            env={"CLAUDE_CODE_SESSION_ID": f"chat-{len(chats)}"},
+                            env={
+                                "CLAUDE_CODE_SESSION_ID": f"chat-{len(chats)}",
+                                "XDG_DATA_HOME": str(tmp_path / "data"),
+                            },
                         )
                     )
                 )
@@ -343,6 +347,41 @@ def test_session_key_between_two_chats_with_the_same_profile(relay, tmp_path):
             assert LeasedTurn.model_validate(
                 question.result().structuredContent
             ).response.content == ("To save time.")
+
+            # Files over 1 MiB go through when both chats advertise large attachments.
+            source = tmp_path / "trace.bin"
+            data = secrets.token_bytes(2 * 1024 * 1024)
+            source.write_bytes(data)
+            relative = await reviewer.call_tool("pigeon_upload", {"path": "trace.bin"})
+            assert relative.isError and "absolute path" in relative.content[0].text
+            uploaded = await reviewer.call_tool(
+                "pigeon_upload", {"path": str(source), "message": "Here is the trace."}
+            )
+            assert not uploaded.isError, uploaded.content[0].text
+            record = json.loads(uploaded.content[0].text)
+            assert record["bytes"] == len(data) and record["status"] == "queued"
+            received = await owner.call_tool("pigeon_receive", {"wait": 5})
+            content = received.structuredContent["result"]["request"]["content"]
+            assert content == f"Here is the trace.\n\n{record['block']}"
+
+            wrong = await owner.call_tool(
+                "pigeon_download", {"attachment_id": record["id"], "sha256": "0" * 64}
+            )
+            assert wrong.isError and "integrity" in wrong.content[0].text
+            saved = await owner.call_tool(
+                "pigeon_download", {"attachment_id": record["id"], "sha256": record["sha256"]}
+            )
+            assert not saved.isError, saved.content[0].text
+            path = Path(json.loads(saved.content[0].text)["path"])
+            # Downloads land read-only in Pigeon's private folder, never a chosen path.
+            assert path.is_relative_to(tmp_path / "data" / "pigeon" / "downloads")
+            assert path.name == "trace.bin" and path.read_bytes() == data
+            assert S_IMODE(path.stat().st_mode) == 0o400
+            assert S_IMODE(path.parent.stat().st_mode) == 0o700
+            again = await owner.call_tool(
+                "pigeon_download", {"attachment_id": record["id"], "sha256": record["sha256"]}
+            )
+            assert again.isError and "already saved" in again.content[0].text
 
     asyncio.run(exchange())
 

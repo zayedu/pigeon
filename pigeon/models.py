@@ -31,6 +31,9 @@ MAX_QUEUE_TIMEOUT = 14_400
 LEASE = 600
 MAX_RUN = 3_600
 MAX_ATTACHMENT = 1024 * 1024
+# Chats that advertise "large_attachments" accept up to 4 MiB. Older clients
+# reject a download over 1 MiB as corrupt. 4 MiB stays under Vercel's body limit.
+MAX_LARGE_ATTACHMENT = 4 * 1024 * 1024
 RELAY_FEATURES = (
     "attachments",
     "peer_capabilities",
@@ -40,6 +43,7 @@ RELAY_FEATURES = (
     "history",
     "claim_ids",
     "manual_queue",
+    "large_attachments",
 )
 Username = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
 
@@ -159,7 +163,16 @@ class Capabilities(Frame):
     conversation_id: UUID4 | None = None
     features: (
         Annotated[
-            list[Literal["wake", "attachments", "websocket", "manual_inbox", "long_messages"]],
+            list[
+                Literal[
+                    "wake",
+                    "attachments",
+                    "websocket",
+                    "manual_inbox",
+                    "long_messages",
+                    "large_attachments",
+                ]
+            ],
             Field(max_length=8),
         ]
         | None

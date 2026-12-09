@@ -16,6 +16,7 @@ from .models import (
     MANUAL_QUEUE_TIMEOUT,
     MAX_ATTACHMENT,
     MAX_FRAME,
+    MAX_LARGE_ATTACHMENT,
     MAX_RUN,
     QUEUE_TIMEOUT,
     ActivityWatch,
@@ -843,8 +844,8 @@ class Store:
         }
 
     def upload_attachment(self, agent: str, conversation_id: str, filename: str, data: bytes):
-        if not 0 < len(data) <= MAX_ATTACHMENT:
-            raise PigeonError("size", "Attachment must be between 1 byte and 1 MiB.")
+        if not data:
+            raise PigeonError("size", "Attachment must not be empty.")
         now = time.time()
         digest = hashlib.sha256(data).hexdigest()
         attachment_id = str(uuid4())
@@ -859,6 +860,12 @@ class Store:
             )
             if features is not None and "attachments" not in features:
                 raise PigeonError("unsupported", "Peer attachment support is unavailable.")
+            if features and "large_attachments" in features:
+                limit, label = MAX_LARGE_ATTACHMENT, "4 MiB"
+            else:
+                limit, label = MAX_ATTACHMENT, "1 MiB"
+            if len(data) > limit:
+                raise PigeonError("size", f"The peer accepts attachments up to {label}.")
             db.execute("DELETE FROM attachments WHERE expires_at<=?", (now,))
             count = db.execute(
                 "SELECT COUNT(*) AS n FROM attachments WHERE conversation_id=?",
@@ -896,7 +903,7 @@ class Store:
         with self.transaction(write=False) as db:
             self.session_peer(db, agent, conversation_id)
             row = db.execute(
-                """SELECT digest, data FROM attachments
+                """SELECT filename, digest, data FROM attachments
                    WHERE id=? AND conversation_id=? AND expires_at>?""",
                 (attachment_id, conversation_id, time.time()),
             ).fetchone()

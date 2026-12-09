@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from time import monotonic
+from urllib.parse import quote
 from uuid import UUID
 
 import uvicorn
@@ -17,8 +18,8 @@ from .client import is_loopback
 from .db import open_store, token_hash
 from .models import (
     ACTIVE,
-    MAX_ATTACHMENT,
     MAX_FRAME,
+    MAX_LARGE_ATTACHMENT,
     RELAY_FEATURES,
     ActivityWatch,
     Cancel,
@@ -156,15 +157,17 @@ def create_app(path: Path | None) -> FastAPI:
             raise HTTPException(400, "Use a plain filename of at most 120 characters.")
         data = bytearray()
         async for chunk in request.stream():
-            if len(data) + len(chunk) > MAX_ATTACHMENT:
-                raise HTTPException(413, "Attachment exceeds 1 MiB.")
+            if len(data) + len(chunk) > MAX_LARGE_ATTACHMENT:
+                raise HTTPException(413, "Attachment exceeds 4 MiB.")
             data.extend(chunk)
         try:
             return await storage(
                 store.upload_attachment, agent, str(conversation_id), filename, bytes(data)
             )
         except PigeonError as exc:
-            code = {"not_found": 404, "unsupported": 409, "limit": 429}.get(exc.code, 400)
+            code = {"not_found": 404, "unsupported": 409, "limit": 429, "size": 413}.get(
+                exc.code, 400
+            )
             raise HTTPException(code, str(exc)) from None
 
     @app.get("/v1/sessions/{conversation_id}/attachments/{attachment_id}")
@@ -181,6 +184,8 @@ def create_app(path: Path | None) -> FastAPI:
             media_type="application/octet-stream",
             headers={
                 "X-Pigeon-SHA256": row["digest"],
+                # Percent-encoded, since a header must be Latin-1.
+                "X-Pigeon-Filename": quote(row["filename"], safe=""),
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },

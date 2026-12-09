@@ -52,7 +52,7 @@ def test_attachment_round_trip_is_scoped_to_an_open_session(relay, tmp_path):
         assert "wake" not in result["features"]
 
     asyncio.run(advertise())
-    with pytest.raises(PigeonError, match="exceeds"):
+    with pytest.raises(PigeonError, match="up to 1 MiB"):
         transfer(
             owner,
             f"/v1/sessions/{conversation}/attachments?filename=big.txt",
@@ -128,6 +128,24 @@ def test_peer_that_never_advertised_can_receive_attachments(identities):
     )
     row = store.download_attachment("@bob/claude", joined["conversation_id"], record["id"])
     assert bytes(row["data"]) == b"trace"
+
+
+def test_large_attachments_need_the_peer_to_advertise_them(identities):
+    from pigeon.models import MAX_LARGE_ATTACHMENT
+
+    store, _, _ = identities
+    shared = store.share("@alice/codex", uuid4(), "l" * 43)
+    joined = store.redeem("@bob/claude", shared["key"], True)
+    sender, session = shared["address"], joined["conversation_id"]
+    large = b"x" * (MAX_ATTACHMENT + 1)
+    # A peer on 0.2.4 or earlier would report a larger download as corrupt.
+    store.capabilities("@bob/claude", None, ["attachments"])
+    with pytest.raises(PigeonError, match="up to 1 MiB"):
+        store.upload_attachment(sender, session, "big.bin", large)
+    store.capabilities("@bob/claude", None, ["attachments", "large_attachments"])
+    store.upload_attachment(sender, session, "big.bin", large)
+    with pytest.raises(PigeonError, match="up to 4 MiB"):
+        store.upload_attachment(sender, session, "huge.bin", b"x" * (MAX_LARGE_ATTACHMENT + 1))
 
 
 def test_relay_attachment_ceiling_is_configurable(identities, monkeypatch):

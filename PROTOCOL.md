@@ -121,7 +121,8 @@ fields, so relays from before a field accept the frame.
 Optional features are advertised in the `ping` response's `features` list.
 Treat an absent list as protocol v1 baseline support. Current relays list
 `attachments`, `peer_capabilities`, `activity_watch`, `leases`,
-`long_messages`, `history`, `claim_ids`, and `manual_queue`. Older relays
+`long_messages`, `history`, `claim_ids`, `manual_queue`, and
+`large_attachments`. Older relays
 reject `renew`, `history`, and a `take` with `claim_id` as invalid frames.
 Relays without `manual_queue` accept a `timeout` of at most 900 and default
 to 300. The wake advertisement expires after 60 seconds without a heartbeat.
@@ -133,16 +134,24 @@ Omit the conversation ID to read your own advertisement.
 
 Use the same chat bearer credential over HTTP(S). POST raw bytes to
 `/v1/sessions/{conversation_id}/attachments?filename={name}` for an open
-session whose peer advertises attachments. Share the returned opaque ID and
-SHA-256 in a text message. GET
-`/v1/sessions/{conversation_id}/attachments/{id}` returns raw bytes and
-`X-Pigeon-SHA256`. Downloads require membership in that same open session.
-The relay serves bytes as an opaque download, and the terminal client
-verifies the digest before saving. WebSocket frames carry only text.
+session. The relay refuses a peer that advertised capabilities without
+`attachments`. A peer that never advertised, such as a terminal-only chat,
+may receive files. Share the returned opaque ID and SHA-256 in a text message.
+Clients send them as one line:
+`[pigeon-attachment id=ID name="NAME" bytes=N sha256=HEX]`. GET
+`/v1/sessions/{conversation_id}/attachments/{id}` returns raw bytes,
+`X-Pigeon-SHA256`, and the percent-encoded `X-Pigeon-Filename`. Downloads
+require membership in that same open session. The relay serves bytes as an
+opaque download, and clients verify the digest before saving. WebSocket
+frames carry only text.
 
-Each attachment holds at most 1 MiB and expires after one hour. The relay
-allows eight files per session, 32 files or 16 MiB per uploader account,
-and 256 files or 64 MiB globally. Limits are checked inside the same write
+Each attachment holds at most 1 MiB, or 4 MiB when the peer advertises
+`large_attachments`, and expires after one hour. Clients from before
+`large_attachments` reject a download over 1 MiB as corrupt. A client
+advertises it only to a relay that lists it in `ping`. The relay allows eight
+files per session and 32 files or 16 MiB per uploader account. The global
+ceiling is 256 files or 64 MiB unless the operator sets
+`PIGEON_RELAY_ATTACHMENT_FILES` or `PIGEON_RELAY_ATTACHMENT_MB`. Limits are checked inside the same write
 transaction as the upload. An attachment from an older relay without
 uploader metadata counts against both participating accounts until it
 expires. A self-hosted relay prunes expired data periodically, and hosted
