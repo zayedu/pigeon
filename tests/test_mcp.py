@@ -155,7 +155,7 @@ def test_cli_daemon_and_stdio_mcp(relay, tmp_path):
             # Read-only checks carry hints so clients need not prompt for them.
             for name in ("pigeon_status", "pigeon_history", "pigeon_capabilities"):
                 assert tools[name].readOnlyHint and tools[name].idempotentHint
-            for name in ("pigeon_cancel", "pigeon_close"):
+            for name in ("pigeon_cancel", "pigeon_close", "pigeon_upload"):
                 assert tools[name].readOnlyHint is False and tools[name].destructiveHint
             for name in ("pigeon_ask", "pigeon_receive", "pigeon_answer", "pigeon_share"):
                 assert tools[name].readOnlyHint is False

@@ -98,6 +98,8 @@ approve each upload and download, like any other tool call. Uploads send the
 other chat a line with the attachment ID and SHA-256. The other agent downloads
 the file into a private, read-only folder (`~/.local/share/pigeon/downloads`)
 and verifies the digest. Nothing is written into a project unless you ask.
+Agents can’t upload keys, credentials, `.env` files, or tool configuration such
+as `~/.ssh` or Pigeon’s own tokens, even when a client auto-approves the call.
 
 You can also transfer from your own terminal with the session ID and your chat
 ID. With `-m`, the upload also sends the other chat the attachment line.

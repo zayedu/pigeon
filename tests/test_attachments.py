@@ -6,6 +6,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -316,3 +317,62 @@ def test_upload_refuses_symlink_and_fifo(tmp_path, monkeypatch):
     for path in (link, fifo):
         with pytest.raises(PigeonError):
             upload_file(cfg, uuid4(), path)
+
+
+def test_agents_cannot_upload_secrets_or_through_symlinks(tmp_path):
+    from pigeon.attachments import agent_shareable
+
+    def refused(path, match="credentials", protected=()):
+        with pytest.raises(PigeonError, match=match):
+            agent_shareable(path, protected)
+
+    def make(relative, text="x"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    report = make("repo/notes/report.md")
+    assert agent_shareable(report) == report.resolve()
+    assert agent_shareable(make("repo/.env.example")).name == ".env.example"
+    for secret in (
+        "home/.ssh/config",
+        "home/.aws/config",
+        "repo/.git/config",
+        "home/.config/gh/hosts.yml",
+        "repo/.env",
+        "repo/.env.production",
+        "repo/deploy/server.PEM",
+        "repo/id_ed25519.pub",
+        "repo/gcp-service-account.json",
+        "repo/.npmrc",
+    ):
+        refused(make(secret))
+    # Pigeon's own relay tokens are refused wherever the profile lives.
+    profile = make("elsewhere/profile.json")
+    refused(profile, protected=(profile.parent,))
+    # A symlinked folder would get past O_NOFOLLOW, which checks only the leaf.
+    key = make("home/.ssh/deploy", "test secret")
+    (tmp_path / "repo" / "assets").symlink_to(key.parent)
+    refused(tmp_path / "repo" / "assets" / "deploy")
+    (tmp_path / "repo" / "innocent.md").symlink_to(key)
+    refused(tmp_path / "repo" / "innocent.md")
+    # An ordinary symlink, like macOS's /tmp, uploads its real target.
+    (tmp_path / "repo" / "link.md").symlink_to(report)
+    assert agent_shareable(tmp_path / "repo" / "link.md") == report.resolve()
+    refused(Path("report.md"), "absolute")
+
+
+def test_quarantine_refuses_a_planted_symlink(tmp_path, monkeypatch):
+    from pigeon import attachments
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "data" / "pigeon").mkdir(parents=True)
+    (tmp_path / "data" / "pigeon" / "downloads").symlink_to(outside)
+    monkeypatch.setattr(attachments, "fetch", lambda *_: (b"data", {"X-Pigeon-Filename": "a.txt"}))
+    cfg = Config(relay="ws://127.0.0.1:8765", agent="@alice/codex", token="t" * 43)
+    with pytest.raises(PigeonError, match="symlink"):
+        attachments.download_to_quarantine(cfg, uuid4(), uuid4(), "0" * 64)
+    assert not list(outside.rglob("a.txt"))

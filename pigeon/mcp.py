@@ -19,9 +19,10 @@ from mcp.types import CallToolResult, Notification, TextContent, ToolAnnotations
 from pydantic import ConfigDict, Field, computed_field
 
 from . import cursor
-from .attachments import download_to_quarantine, upload_file
+from .attachments import agent_shareable, download_to_quarantine, upload_file
 from .client import ask_agent, open_client
-from .config import Config, chat_share, remember_chat_address
+from .config import Config, chat_share, remember_chat_address, state_path
+from .files import default_config
 from .models import (
     ACTIVE,
     MAX_WAIT,
@@ -139,7 +140,9 @@ def tool_error(exc: PigeonError) -> ToolError:
 
 # Hints let clients skip approval prompts for checks that change nothing.
 READ_ONLY_TOOLS = {"pigeon_capabilities", "pigeon_history", "pigeon_status"}
-DESTRUCTIVE_TOOLS = {"pigeon_cancel", "pigeon_close"}
+# An upload discloses a local file to someone else and cannot be undone, so
+# clients that auto-approve other calls should still ask for it.
+DESTRUCTIVE_TOOLS = {"pigeon_cancel", "pigeon_close", "pigeon_upload"}
 
 
 def annotations_for(name: str) -> ToolAnnotations:
@@ -513,17 +516,22 @@ def create_mcp(
 
         Upload only a file the user named for this peer. Never upload secrets, keys, or
         credentials. Pass an absolute path. With `message`, also send that message with
-        a [pigeon-attachment ...] line the peer can download from.
+        a [pigeon-attachment ...] line the peer can download from. When answering a
+        request you claimed, omit `message` and put the returned `block` in pigeon_answer.
         """
-        source = Path(path).expanduser()
-        if not source.is_absolute():
-            raise ToolError("Pass an absolute path to the file.")
+        protected = [default_config().parent]
+        if profile is not None:
+            protected += [profile, state_path(profile)]
+        source = agent_shareable(Path(path).expanduser(), tuple(protected))
+        if message is not None:
+            # Leave room for the attachment line so a long message fails before upload.
+            checked(f"{message}\n\n" + "x" * 400)
         actor, session_id, peer = await resolve_send(ctx, conversation_id)
         if session_id is None:
             raise ToolError("Files can only be shared within a session.")
         record = await asyncio.to_thread(upload_file, actor, session_id, source)
         if message is not None:
-            text = checked(f"{message}\n\n{record['block']}")
+            text = f"{message}\n\n{record['block']}"
             try:
                 turn = await ask_tracked(actor, text, to=peer, conversation_id=session_id, wait=0)
             except PigeonError as exc:

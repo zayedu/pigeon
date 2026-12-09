@@ -1,3 +1,4 @@
+import fnmatch
 import hashlib
 import json
 import os
@@ -51,6 +52,92 @@ def transfer(config: Config, path: str, *, data: bytes | None = None):
         raise PigeonError("transfer", reason) from None
     except (URLError, OSError, TimeoutError) as exc:
         raise PigeonError("transfer", "Could not reach the attachment endpoint.") from exc
+
+
+# Folders and file patterns an agent must never send, whatever a message says. A
+# peer's text can steer an agent, so this check runs in code, not in the prompt.
+SECRET_FOLDERS = {
+    ".1password",
+    ".aws",
+    ".azure",
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".docker",
+    ".git",
+    ".gnupg",
+    ".kube",
+    ".password-store",
+    ".ssh",
+    "1password",
+    "keychains",
+}
+SECRET_CONFIG_FOLDERS = {"gcloud", "gh", "op", "pigeon"}
+SECRET_NAMES = (
+    ".env",
+    ".env.*",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".pgpass",
+    ".pypirc",
+    "*.kdbx",
+    "*.key",
+    "*.p12",
+    "*.pem",
+    "*.pfx",
+    "*credentials*",
+    "*service-account*.json",
+    "*secret*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    "id_rsa*",
+)
+SAFE_NAMES = {".env.example", ".env.sample", ".env.template"}
+
+
+def agent_shareable(path: Path, protected: tuple[Path, ...] = ()) -> Path:
+    """Return the real file an agent may upload, or refuse a secret.
+
+    The user's terminal flow shows the path and asks first. An agent's tool call
+    may be auto-approved, so it gets these hard limits instead. Both the given
+    path and its target are checked, so a symlink cannot disguise a secret.
+    """
+    if not path.is_absolute():
+        raise PigeonError("file_path", "Pass an absolute path to the file.")
+    try:
+        real = path.resolve(strict=True)
+    except OSError:
+        raise PigeonError("file_read", "Could not read the selected file.") from None
+    roots = [root.resolve() for root in protected]
+    if any(
+        secret_path(candidate) or any(candidate.is_relative_to(root) for root in roots)
+        for candidate in (Path(os.path.normpath(path)), real)
+    ):
+        raise PigeonError(
+            "file_refused",
+            "Pigeon does not let agents upload credentials, keys, or tool configuration. "
+            "If the user really means to share this file, they can run "
+            "pigeon attachment upload in their own terminal.",
+        )
+    return real
+
+
+def secret_path(path: Path) -> bool:
+    parts = [part.lower() for part in path.parts]
+    name = parts[-1]
+    return (
+        any(
+            folder == ".config" and following in SECRET_CONFIG_FOLDERS
+            for folder, following in zip(parts, parts[1:], strict=False)
+        )
+        or any(part in SECRET_FOLDERS for part in parts[:-1])
+        or (
+            name not in SAFE_NAMES
+            and any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_NAMES)
+        )
+    )
 
 
 def upload_file(config: Config, conversation_id: UUID, source: Path):
@@ -156,7 +243,10 @@ def download_to_quarantine(
     folder = quarantine_root() / str(conversation_id) / str(attachment_id)
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for part in (folder, folder.parent, folder.parent.parent):
+        for part in (folder.parent.parent.parent, folder.parent.parent, folder.parent, folder):
+            # A planted symlink would redirect the write out of the private folder.
+            if part.is_symlink():
+                raise PigeonError("file_write", f"{part} must not be a symlink.")
             part.chmod(0o700)
     except OSError as exc:
         raise PigeonError("file_write", "Could not create the downloads folder.") from exc
