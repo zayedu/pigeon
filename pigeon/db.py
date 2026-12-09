@@ -1073,7 +1073,8 @@ class RemoteStore(Store):
                 with suppress(Exception):
                     connection.close()
             raise sqlite3.OperationalError("Shared database request failed.") from exc
-        except BaseException:
+        except PigeonError:
+            # An application refusal leaves the stream healthy, so keep it.
             try:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
@@ -1082,6 +1083,13 @@ class RemoteStore(Store):
                     connection.close()
             else:
                 self.idle.db = (connection, time.monotonic())
+            raise
+        except BaseException:
+            # Anything else, such as a reset socket or cancellation, may leave the
+            # stream unusable, so drop it.
+            if connection is not None:
+                with suppress(Exception):
+                    connection.close()
             raise
         self.idle.db = (connection, time.monotonic())
 

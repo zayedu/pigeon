@@ -808,10 +808,17 @@ def test_shared_store_reuses_connections_and_drops_broken_ones(monkeypatch, tmp_
     store.grant(BOB, ALICE, True)
     assert len(opened) == 2
 
+    # So does any other failure, such as a reset socket.
+    with pytest.raises(OSError):
+        with store.transaction(write=False):
+            raise ConnectionResetError
+    store.grant(BOB, ALICE, True)
+    assert len(opened) == 3
+
     # A connection idle too long is replaced instead of reused.
     monkeypatch.setattr(RemoteStore, "IDLE_SECONDS", -1.0)
     store.grant(BOB, ALICE, True)
-    assert len(opened) == 3
+    assert len(opened) == 4
 
 
 def test_shared_waits_back_off_after_the_first_seconds():
