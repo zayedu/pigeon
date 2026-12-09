@@ -14,6 +14,12 @@ from uuid import UUID, uuid4
 from .models import LEGACY_TEXT, PigeonError, Turn
 
 
+def stop_group(pid: int) -> None:
+    # macOS reports EPERM, not ESRCH, when the group holds only an unreaped child.
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
 @asynccontextmanager
 async def subprocess(*args, cwd: Path, env: dict[str, str]):
     spawn = asyncio.create_task(
@@ -32,16 +38,14 @@ async def subprocess(*args, cwd: Path, env: dict[str, str]):
         process = await asyncio.shield(spawn)
     except asyncio.CancelledError:
         process = await spawn
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+        stop_group(process.pid)
         await process.communicate()
         raise
     try:
         yield process
     finally:
         if process.returncode is None or not process.stdout.at_eof():
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            stop_group(process.pid)
         # A terminated child may have inherited stdout. Bound the drain as well.
         with suppress(TimeoutError):
             async with asyncio.timeout(2):
