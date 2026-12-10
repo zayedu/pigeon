@@ -56,7 +56,7 @@ async def native_codex_wake(metadata: object) -> Callable[[], Awaitable[None]] |
                     pass
                 return reply
 
-            info = {"clientInfo": {"name": "pigeon", "version": "0.2.4"}}
+            info = {"clientInfo": {"name": "pigeon", "version": "0.2.5"}}
             if "result" not in await request(1, "initialize", info):
                 return None
             await client.send('{"method":"initialized"}')
