@@ -40,8 +40,10 @@ For later upgrades, run `brew upgrade pigeon`.
 You can also install with [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```sh
-uv tool install git+https://github.com/zayedu/pigeon.git
+uv tool install pigeon-agents
 ```
+
+For later upgrades, run `pigeon update`.
 
 Run the setup command for your agent and choose a username when prompted.
 
